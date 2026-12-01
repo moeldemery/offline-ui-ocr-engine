@@ -1,0 +1,89 @@
+{
+  "main": {
+    "image_filename": "image.png",
+    "output_dir": "output",
+    "output_filename_template": "{stem}_ui.json",
+    "debug_dir": "debug",
+    "save_debug": true,
+    "debug_filename_templates": {
+      "stage1": "s1_{stem}.png",
+      "stage2": "s2_{stem}_ocr_{engine}.png",
+      "stage3": "s3_{stem}_preprocess.png",
+      "stage4": "s4_{stem}_classified.png",
+      "stage5": "s5_{stem}_states.png",
+      "stage6": "s6_{stem}_graph.png",
+      "stage7": "s7_{stem}_final.png"
+    },
+    "debug_json_filename_templates": {
+      "stage0": "s0_{stem}.json",
+      "stage1": "s1_{stem}.json",
+      "stage2": "s2_{stem}.json",
+      "stage3": "s3_{stem}.json",
+      "stage4": "s4_{stem}.json",
+      "stage5": "s5_{stem}.json",
+      "stage6": "s6_{stem}_graph.json",
+      "stage7": "s7_{stem}.json"
+    }
+  },
+  "runtime": {
+    "opencv": {
+      "num_threads": 2,
+      "use_opencl": false,
+      "use_optimized": true
+    },
+    "ocr": {
+      "engine": "rapidocr",
+      "engines": ["tesseract", "rapidocr"],
+      "use_orientation_cls": false,
+      "rec_batch_num": 6,
+      "intra_op_threads": 2,
+      "inter_op_threads": 1,
+      "warmup_enabled": true,
+      "model_paths": {
+        "det": "libs/PP-OCRv6_det_small.onnx",
+        "rec": "libs/PP-OCRv6_rec_small.onnx"
+      }
+    }
+  },
+  "s1_theme": {
+    "threshold": 115,
+    "downscaling_width": 320
+  },
+  "s3_preprocess": {
+    "resolution_scale": {
+      "baseline_width": 1920.0,
+      "baseline_height": 1080.0,
+      "minimum": 0.75,
+      "maximum": 2.25,
+      "fallback": 1.0,
+      "decimal_places": 3
+    },
+    "scale": 1.0,
+    "canny_low": 50,
+    "canny_high": 140,
+    "blackhat_thresh": 48,
+    "generate_text_mask": true
+  },
+  "s2_ocr": {
+    "engine": "rapidocr",
+    "engines": ["tesseract", "rapidocr"],
+    "lang": null,
+    "min_confidence": 0.4,
+    "fallback_text_height": 14.0
+  },
+  "s4_geometry": {
+    "max_angle_deg": 3.0,
+    "min_rectangularity": 0.8,
+    "max_stroke_cv": 0.75
+  },
+  "s5_state": {
+    "toggle_ink_threshold": 0.14
+  },
+  "s6_graph": {
+    "max_neighbors": 3,
+    "max_distance": "max"
+  },
+  "s7_output": {
+    "include_containers": false
+  }
+}
