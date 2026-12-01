@@ -1,7 +1,7 @@
 """Scale-aware candidate proposals. No application-specific geometry."""
 
-import cv2
-import numpy as np
+import cv2 # type: ignore
+import numpy as np # type: ignore
 from .s4_config import resolve_config
 
 
@@ -350,8 +350,8 @@ def detect_geometry_candidates(
             aspect = w / h
             circular = (
                 0.75 <= aspect <= 1.33
-                and 0.60 <= rect <= 0.82
-                and circ >= 0.76
+                and 0.60 <= rect <= 0.94
+                and circ >= 0.95
                 and max(w, h) <= 2.0 * H
             )
             # A proposal fully inside the (slightly padded) OCR footprint is
@@ -375,7 +375,10 @@ def detect_geometry_candidates(
                         and min(w, h) >= 0.9 * H
                         and abs(x - q[0]) <= 0.7 * H
                         and q[0] + q[2] >= x + w + H
-                        and min(_straight_border_evidence(gray, b, H, cfg)) >= 0.85
+                        and (
+                            min(_straight_border_evidence(gray, b, H, cfg)) >= 0.85
+                            or circ >= 0.70            # curved controls (radio buttons)
+                        )
                     ):
                         continue
                     glyph = True

@@ -1,6 +1,15 @@
 {
   "main": {
-    "image_filenames": ["snapshot1.png", "snapshot2.png", "snapshot3.jpeg", "snapshot4.png"],
+    "image_filenames": [
+      "image.png",
+      "snapshot1.png",
+      "snapshot2.png",
+      "snapshot3.png",
+      "snapshot4.png",
+      "snapshot5.png",
+      "snapshot6.png",
+      "snapshot7.png"
+    ],
     "output_dir": "output",
     "output_filename_template": "{stem}_ui.json",
     "debug_dir": "debug",

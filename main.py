@@ -5,9 +5,9 @@ from pathlib import Path
 import time
 from datetime import datetime
 
-import cv2
-import numpy as np
-from PIL import Image
+import cv2 # type: ignore
+import numpy as np # type: ignore
+from PIL import Image # type: ignore
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
