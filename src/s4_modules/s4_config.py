@@ -1,80 +1,36 @@
-"""S4 configuration: regex patterns and constants."""
-import re
+"""Generic, dimensionless S4 defaults. Pixel floors are raster safeguards."""
 
-DATE_LABEL_RE = re.compile(
-    r"\b(date|datum|dob|birth|valid|from|to|von|bis|start|end|expire|expiry)\b",
-    re.IGNORECASE,
-)
-DATE_VALUE_RE = re.compile(
-    r"(\d{1,4}[./-]\d{1,2}[./-]\d{1,4}|[ymd]{2,4}[./-][md]{2}[./-][yd]{2,4}|__[./-]__)",
-    re.IGNORECASE,
-)
-BUTTON_HINT_RE = re.compile(
-    r"\b(save|reset|cancel|close|ok|apply|submit|generate|export|import|print|add|remove|delete|new|edit|search|filter|next|back|prev)\b",
-    re.IGNORECASE,
-)
-
-# Short symbol buttons (+ - × x)
-SHORT_SYMBOL_MAX_LEN = 2
-
-# Geometry detection parameters (moved from s4_classify.py for central config)
-DEFAULT_MIN_WIDTH = 15
-DEFAULT_MIN_AREA = 400
-DEFAULT_MAX_ANGLE_DEG = 3.0
-DEFAULT_MIN_RECTANGULARITY = 0.78
-DEFAULT_MAX_STROKE_CV = 0.80
-
-# Geometry calibration parameters
-DEFAULT_GEOMETRY_CALIBRATION = 1.0
-DEFAULT_FALLBACK_TEXT_HEIGHT = 14.0
-DEFAULT_MIN_VISUAL_TEXT_HEIGHT = 8.0
-DEFAULT_MAX_VISUAL_TEXT_HEIGHT = 48.0
-
-# Small-control detection parameters
-DEFAULT_SMALL_CONTROL_MIN_DIM = 12
-DEFAULT_SMALL_CONTROL_MAX_DIM_FACTOR = 1.9
-DEFAULT_SMALL_CONTROL_MIN_AREA_FACTOR = 0.3
-DEFAULT_SMALL_CONTROL_OCR_OVERLAP_MIN = 0.15
-DEFAULT_SMALL_CONTROL_STRUCTURAL_EVIDENCE_MIN = 0.5
-
-# Circular/elliptical detection parameters
-DEFAULT_CIRCULARITY_MIN = 0.70
-DEFAULT_ELLIPSE_ECCENTRICITY_MAX = 0.85
-DEFAULT_MIN_CIRCULAR_DIM = 10
-DEFAULT_MAX_CIRCULAR_DIM_FACTOR = 4.0
-
-# Incomplete/weak boundary parameters
-DEFAULT_WEAK_BORDER_MIN_EDGE_RATIO = 0.40
-DEFAULT_INCOMPLETE_RECT_MIN_SIDES = 3
-DEFAULT_NAV_TAB_BORDER_CONTINUITY_MIN = 0.60
-DEFAULT_GROUP_BOX_OUTLINE_MIN = 0.50
-
-# Duplicate suppression
-DEFAULT_DUP_TOL_XY_FACTOR = 0.22
-DEFAULT_DUP_TOL_WH_FACTOR = 0.30
-DEFAULT_MAX_ANCESTOR_CHECKS = 2
-
-# OCR association parameters
-DEFAULT_PAD_Y = 6
-DEFAULT_MIN_OVERLAP = 0.10
-DEFAULT_MAX_X_GAP_FACTOR = 1.5
-DEFAULT_Y_TOL_FACTOR = 8.0
-
-# Label association parameters
-DEFAULT_MAX_GAP_PX_FACTOR = 220.0
-DEFAULT_V_TOL_FACTOR = 16.0
-DEFAULT_CHECKBOX_MAX_RIGHT_GAP_FACTOR = 1.5
-DEFAULT_CHECKBOX_V_TOL_FACTOR = 0.85
-
-# Tab detection parameters
-DEFAULT_TAB_MIN_H_FACTOR = 16.0
-DEFAULT_TAB_MAX_H_FACTOR = 52.0
-DEFAULT_TAB_MIN_W_FACTOR = 35.0
-DEFAULT_TAB_MAX_W_FACTOR = 280.0
-DEFAULT_TAB_Y_TOL_FACTOR = 4.0
-DEFAULT_TAB_MAX_GAP_FACTOR = 12.0
-
-# Visualization palette
+DEFAULTS = {
+    "min_dim_h": 0.48,
+    "min_area_h2": 0.22,
+    "max_small_h": 1.95,
+    "row_max_h": 3.5,
+    "edge_floor": 4,
+    "edge_noise_multiplier": 3.0,
+    "line_length_h": 0.45,
+    "close_gap_h": 0.16,
+    "side_band_h": 0.12,
+    "side_coverage": 0.55,
+    "min_rectangularity": 0.67,
+    "dedup_edge_h": 0.16,
+    "dedup_iou": 0.78,
+    "max_candidates": 1800,
+    "ocr_overlap": 0.62,
+    "ocr_vertical_overlap": 0.62,
+    "ocr_owner_margin": 0.10,
+    "phrase_gap_h": 0.65,
+    "row_offset_h": 0.42,
+    "label_gap_h": 10.0,
+    "label_above_gap_h": 1.5,
+    "label_margin": 0.15,
+    "toggle_gap_h": 1.4,
+    "title_gap_h": 0.7,
+    "tab_gap_h": 0.65,
+    "chevron_zone_h": 1.5,
+    "chevron_min_contrast": 12.0,
+    "geometry_calibration": 1.0,
+    "max_angle_deg": 5.0,
+}
 PALETTE = {
     "text_input": (255, 140, 0),
     "dropdown": (255, 0, 255),
@@ -88,3 +44,36 @@ PALETTE = {
     "label": (0, 255, 128),
     "unknown_control": (200, 200, 200),
 }
+
+
+def resolve_config(overrides=None):
+    import math
+
+    cfg = dict(DEFAULTS)
+    ignored = []
+    for key, value in (overrides or {}).items():
+        if key not in cfg:
+            ignored.append(key)
+            continue
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            raise ValueError("Invalid S4 setting: " + key)
+        cfg[key] = value
+    for k in (
+        "side_coverage",
+        "min_rectangularity",
+        "dedup_iou",
+        "ocr_overlap",
+        "ocr_vertical_overlap",
+        "ocr_owner_margin",
+        "label_margin",
+    ):
+        if cfg[k] > 1:
+            raise ValueError(k + " must be <= 1")
+    if int(cfg["max_candidates"]) != cfg["max_candidates"]:
+        raise ValueError("max_candidates must be an integer")
+    return cfg, sorted(ignored)

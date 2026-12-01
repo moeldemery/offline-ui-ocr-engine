@@ -36,7 +36,7 @@ def run_benchmark(image_path, num_warm_runs=5, num_measurement_runs=10):
     with Image.open(image_path) as pil_img:
         bgr = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
 
-    debug_dir = Path(__file__).resolve().parent.parent / "debug"
+    debug_dir = Path(__file__).resolve().parent.parent / "debug" / Path(image_path).stem
     debug_dir.mkdir(parents=True, exist_ok=True)
 
     output_json_path = debug_dir / f"benchmark_rapidocr_{Path(image_path).stem}.json"

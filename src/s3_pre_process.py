@@ -227,6 +227,7 @@ def extract_borders_and_text_mask_single_polarity(
 
 def build_border_map_from_array(
     bgr_img,
+    config=None,
     scale=1.0,
     theme_hint=None,
     canny_low=50,
@@ -235,7 +236,8 @@ def build_border_map_from_array(
     *,
     generate_text_mask=True,
     save_debug_images=False,
-    debug_prefix=None,
+    debug_borders_path=None,
+    debug_text_mask_path=None,
 ):
     """
     Builds border edges and optional text evidence mask from BGR image.
@@ -249,6 +251,8 @@ def build_border_map_from_array(
 
     Args:
         bgr_img: 3-channel uint8 BGR image (H, W, 3)
+        config: Optional full configuration dict (from config.json). If provided,
+                preprocessing settings are extracted from config["s3_preprocess"].
         scale: Morphology scale factor (S3 text-mask only; distinct from S4 geometry scale)
         theme_hint: Optional theme hint ("dark" or "light")
         canny_low: Lower Canny threshold
@@ -256,11 +260,27 @@ def build_border_map_from_array(
         blackhat_thresh: Threshold for MORPH_BLACKHAT
         generate_text_mask: Whether to generate text evidence mask (keyword-only)
         save_debug_images: Whether to save debug PNGs
-        debug_prefix: Path prefix for debug outputs
+        debug_borders_path: Path for debug borders PNG output
+        debug_text_mask_path: Path for debug text mask PNG output
 
     Returns:
         Dictionary with border_img (uint8), text_mask (uint8 or None), and metadata
     """
+    # Extract settings from config if provided
+    if config is not None:
+        preprocess_settings = config.get("s3_preprocess", {})
+        # Use config values as defaults, overridden by explicit parameters
+        if scale == 1.0:  # default not overridden
+            scale = preprocess_settings.get("scale", 1.0)
+        if canny_low == 50:  # default not overridden
+            canny_low = preprocess_settings.get("canny_low", 50)
+        if canny_high == 140:  # default not overridden
+            canny_high = preprocess_settings.get("canny_high", 140)
+        if blackhat_thresh == 48:  # default not overridden
+            blackhat_thresh = preprocess_settings.get("blackhat_thresh", 48)
+        if generate_text_mask is True:  # default not overridden
+            generate_text_mask = preprocess_settings.get("generate_text_mask", True)
+
     start_time = time.perf_counter()
 
     # Input validation
@@ -333,21 +353,13 @@ def build_border_map_from_array(
     }
 
     if save_debug_images:
-        if debug_prefix is None:
-            raise ValueError("debug_prefix is required when save_debug_images=True")
-        prefix = Path(debug_prefix)
-        if not prefix.name or not str(prefix.name).strip():
-            raise ValueError("debug_prefix must have a non-empty name")
-        prefix.parent.mkdir(parents=True, exist_ok=True)
-        border_path = prefix.parent / f"{prefix.name}_borders.png"
-        mask_path = prefix.parent / f"{prefix.name}_text_mask.png"
-        if combined_text_mask is None:
-            # Stale text-mask from a previous run must not survive. A failed
-            # unlink (e.g. locked file) is explicit, not a silently stale PNG.
-            mask_path.unlink(missing_ok=True)
-        _write_png_atomic(border_path, border_img)
-        if combined_text_mask is not None:
-            _write_png_atomic(mask_path, combined_text_mask)
+        if debug_borders_path is not None:
+            _write_png_atomic(debug_borders_path, border_img)
+        if combined_text_mask is not None and debug_text_mask_path is not None:
+            _write_png_atomic(debug_text_mask_path, combined_text_mask)
+        elif combined_text_mask is None and debug_text_mask_path is not None:
+            # Stale text-mask from a previous run must not survive
+            Path(debug_text_mask_path).unlink(missing_ok=True)
 
     return result
 
@@ -394,10 +406,12 @@ def build_border_map_from_path(
 if __name__ == "__main__":
     import sys
     image_path = Path("snapshot1.png")
-    debug_dir = Path(__file__).resolve().parent.parent / "debug"
+    debug_dir = Path(__file__).resolve().parent.parent / "debug" / image_path.stem
     debug_dir.mkdir(parents=True, exist_ok=True)
-    debug_prefix = debug_dir / f"s3_{image_path.stem}"
-    output_path = debug_dir / f"s3_{image_path.stem}.json"
+    stem = image_path.stem
+    borders_path = debug_dir / f"s3_{stem}_borders.png"
+    text_mask_path = debug_dir / f"s3_{stem}_text_mask.png"
+    output_path = debug_dir / f"s3_{stem}.json"
 
     if not image_path.exists():
         print(f"Image not found: {image_path}")
@@ -407,7 +421,8 @@ if __name__ == "__main__":
         image_path,
         scale=1.0,
         save_debug_images=True,
-        debug_prefix=debug_prefix,
+        debug_borders_path=borders_path,
+        debug_text_mask_path=text_mask_path,
     )
 
     serializable = {
@@ -417,12 +432,8 @@ if __name__ == "__main__":
         json.dumps(serializable, indent=2), encoding="utf-8"
     )
     print(f"Saved JSON output to {output_path}")
-    print(
-        f"Saved borders PNG to {debug_dir / f'{debug_prefix.name}_borders.png'}"
-    )
+    print(f"Saved borders PNG to {borders_path}")
     if result.get("text_mask") is not None:
-        print(
-            f"Saved text mask PNG to {debug_dir / f'{debug_prefix.name}_text_mask.png'}"
-        )
+        print(f"Saved text mask PNG to {text_mask_path}")
     else:
         print("Text mask generation was disabled")

@@ -1,289 +1,211 @@
-"""S4 classification: imaging helpers, tab detection, button/input disambiguation, and the main entry.
+"""Deterministic geometry + OCR classification. Evidence is not a calibrated probability."""
 
-Implements corrected tab detection, checkbox/radio classification, dropdown
-classification, semantic evidence, classification uncertainty (unknown_control),
-and the S4 output contract (unique frame-local element IDs, independent bbox/ocr_bbox,
-explicit classification ambiguity).
-"""
+import re
+from datetime import date
 import cv2
 import numpy as np
-import copy
-import re
-
-from .s4_config import (
-    DATE_LABEL_RE,
-    DATE_VALUE_RE,
-    BUTTON_HINT_RE,
-    SHORT_SYMBOL_MAX_LEN,
-    DEFAULT_MIN_WIDTH,
-    DEFAULT_MIN_AREA,
-    DEFAULT_MAX_ANGLE_DEG,
-    DEFAULT_MIN_RECTANGULARITY,
-    DEFAULT_MAX_STROKE_CV,
-    DEFAULT_PAD_Y,
-    DEFAULT_MIN_OVERLAP,
-    DEFAULT_MAX_X_GAP_FACTOR,
-    DEFAULT_Y_TOL_FACTOR,
-    DEFAULT_MAX_GAP_PX_FACTOR,
-    DEFAULT_V_TOL_FACTOR,
-    DEFAULT_CHECKBOX_MAX_RIGHT_GAP_FACTOR,
-    DEFAULT_CHECKBOX_V_TOL_FACTOR,
-    DEFAULT_TAB_MIN_H_FACTOR,
-    DEFAULT_TAB_MAX_H_FACTOR,
-    DEFAULT_TAB_MIN_W_FACTOR,
-    DEFAULT_TAB_MAX_W_FACTOR,
-    DEFAULT_TAB_Y_TOL_FACTOR,
-    DEFAULT_TAB_MAX_GAP_FACTOR,
-)
+from .s4_config import resolve_config
 from .s4_geometry import (
+    gray_image,
+    calibrate,
     detect_geometry_candidates,
+    intersection,
     _is_inside,
-    _is_center_inside,
-    _classify_coarse_geometry,
+    union_bbox,
 )
-from .s4_ocr_association import (
-    _slice_ocr_for_box,
-    _group_remaining_ocr_items,
-    _split_text_for_buttons,
-    _find_adjacent_left_label,
-    _find_checkbox_right_label,
-    _find_top_left_group_title,
+from .s4_ocr_association import normalize, assign_ocr, group, associate, confidence, cy
+
+DATE_HINT = re.compile(r"\b(date|datum|geburtsdatum|dob|birthday)\b", re.I)
+DATE_PATTERN = re.compile(r"(\d{1,4})[./-](\d{1,2})[./-](\d{1,4})")
+ACTION_HINT = re.compile(
+    r"\b(save|reset|cancel|close|apply|submit|generate|export|import|print|add|remove|delete|search|speichern|abbrechen|schließen|ok)\b",
+    re.I,
 )
+SYMBOLS = {"+", "-", "−", "–", "×", "✕", "⋯", "…", "?", "!"}
 
 
-# ---------------------------------------------------------------------------
-# Imaging helpers
-# ---------------------------------------------------------------------------
-
-def _sample_interior_and_surround_luma(gray, bbox, scale=1.0):
-    x, y, w, h = bbox
-    img_h, img_w = gray.shape
-    pad_in = max(2, int(round(3 * scale)))
-    pad_out = max(6, int(round(8 * scale)))
-
-    ix0 = min(img_w - 1, x + pad_in)
-    iy0 = min(img_h - 1, y + pad_in)
-    ix1 = max(ix0 + 1, x + w - pad_in)
-    iy1 = max(iy0 + 1, y + h - pad_in)
-    interior = gray[iy0:iy1, ix0:ix1]
-    interior_luma = float(np.median(interior)) if interior.size > 0 else 128.0
-
-    ox0, oy0 = max(0, x - pad_out), max(0, y - pad_out)
-    ox1, oy1 = min(img_w, x + w + pad_out), min(img_h, y + h + pad_out)
-    outer = gray[oy0:oy1, ox0:ox1].copy()
-    mask = np.ones(outer.shape, dtype=bool)
-    mask[
-        max(0, y - oy0):min(outer.shape[0], y + h - oy0),
-        max(0, x - ox0):min(outer.shape[1], x + w - ox0),
-    ] = False
-    surround = outer[mask]
-    surround_luma = float(np.median(surround)) if surround.size > 0 else interior_luma
-    return interior_luma, surround_luma
-
-
-def _has_right_chevron(gray, bbox, detected_theme, scale=1.0):
-    x, y, w, h = bbox
-    if w < 24 * scale or h < 12 * scale:
+def _valid_date(text):
+    m = DATE_PATTERN.fullmatch(text.strip())
+    if not m:
         return False
-    strip_w = max(int(round(10 * scale)), int(w * 0.16))
-    x0 = max(0, x + w - strip_w)
-    x1 = max(x0 + 1, x + w - max(2, int(round(2 * scale))))
-    y0 = max(0, y + max(2, int(round(3 * scale))))
-    y1 = max(y0 + 1, y + h - max(2, int(round(3 * scale))))
-    roi = gray[y0:y1, x0:x1]
-    if roi.size == 0:
+    a, b, c = m.groups()
+    if len(a) == 4:
+        options = [(int(a), int(b), int(c))]
+    elif len(c) in (2, 4):
+        options = [
+            (int(c) + (2000 if len(c) == 2 else 0), int(b), int(a)),
+            (int(c) + (2000 if len(c) == 2 else 0), int(a), int(b)),
+        ]
+    else:
         return False
-    norm = cv2.bitwise_not(roi) if detected_theme == "light" else roi
-    bg = float(np.median(norm))
-    diff = cv2.absdiff(norm, np.full_like(norm, int(bg)))
-    _, fg = cv2.threshold(diff, 28, 255, cv2.THRESH_BINARY)
-    contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    roi_h, roi_w = roi.shape
-    for cnt in contours:
-        cx, cy, cw, ch = cv2.boundingRect(cnt)
-        area = cv2.contourArea(cnt)
-        if cw >= max(3, int(round(4 * scale))) and ch >= max(3, int(round(3 * scale))):
-            if cw <= roi_w * 0.85 and ch <= roi_h * 0.75 and area >= max(6.0, 8.0 * scale):
-                fill = area / float(cw * ch)
-                cy_rel = (cy + ch * 0.5) / float(roi_h)
-                if 0.30 <= fill <= 0.80 and 0.20 <= cy_rel <= 0.80:
-                    return True
+    for y, m, d in options:
+        try:
+            date(y, m, d)
+            return True
+        except ValueError:
+            pass
     return False
 
 
-def _aggregate_confidence_ocr(items):
-    """Aggregate OCR confidence from nullable values; preserve None when missing/invalid."""
-    if not items:
-        return None
-    confs = []
-    for it in items:
-        c = it.get("confidence")
-        if c is not None:
-            try:
-                f = float(c)
-                if np.isfinite(f) and 0.0 <= f <= 1.0:
-                    confs.append(f)
-            except (TypeError, ValueError):
-                pass
-    if not confs:
-        return None
-    return round(float(np.mean(confs)), 4)
-
-
-# ---------------------------------------------------------------------------
-# Main tab-strip detection
-# ---------------------------------------------------------------------------
-
-def _detect_tab_strips(candidates, gray, scale=1.0, detected_theme="light"):
-    """
-    Detect tab strips with structural evidence.
-
-    Removed automatic acceptance of three aligned rectangles as tabs.
-    Requires actual tab-specific visual or structural evidence:
-    - Shared navigation baselines, panel attachment and border continuity.
-    Separates unrelated tab strips.
-    """
-    tab_indices = set()
-    min_h = DEFAULT_TAB_MIN_H_FACTOR * scale
-    max_h = DEFAULT_TAB_MAX_H_FACTOR * scale
-    min_w = DEFAULT_TAB_MIN_W_FACTOR * scale
-    max_w = DEFAULT_TAB_MAX_W_FACTOR * scale
-    y_tol = max(3.0, DEFAULT_TAB_Y_TOL_FACTOR * scale)
-    max_gap = max(8.0, DEFAULT_TAB_MAX_GAP_FACTOR * scale)
-
-    eligible = [
-        (i, c) for i, c in enumerate(candidates)
-        if c["type"] in ("button", "single_row_box", "container")
-        and min_h <= c["bbox"][3] <= max_h
-        and min_w <= c["bbox"][2] <= max_w
+def _fill(gray, b, H):
+    x, y, w, h = b
+    ih, iw = gray.shape
+    pad = max(1, round(0.12 * H))
+    ring = max(2, round(0.35 * H))
+    inner = gray[y + pad : y + h - pad, x + pad : x + w - pad]
+    outer = gray[
+        max(0, y - ring) : min(ih, y + h + ring),
+        max(0, x - ring) : min(iw, x + w + ring),
     ]
+    if not inner.size:
+        return 0.0, 0.0
+    ox = max(0, x - ring)
+    oy = max(0, y - ring)
+    mask = np.ones(outer.shape, bool)
+    mask[y - oy : y - oy + h, x - ox : x - ox + w] = False
+    a = float(np.median(inner))
+    z = float(np.median(outer[mask])) if mask.any() else a
+    return a, abs(a - z)
 
-    used = set()
-    for i, c1 in eligible:
-        if i in used:
-            continue
-        x1, y1, w1, h1 = c1["bbox"]
-        strip = [(i, c1)]
-        for j, c2 in eligible:
-            if i == j or j in used:
+
+def _chevron(gray, b, H, ocr, cfg):
+    """Detect compact downward triangles/V shapes, not arbitrary right-side ink."""
+    x, y, w, h = b
+    if w < 1.6 * H or h < 0.65 * H:
+        return False
+    inset = max(1, round(0.14 * H))
+    zw = min(w // 2, round(cfg["chevron_zone_h"] * H))
+    x0 = x + w - zw
+    y0 = y + inset
+    roi = gray[y0 : y + h - inset, x0 : x + w - inset]
+    if min(roi.shape, default=0) < 3:
+        return False
+    bg = int(np.median(roi))
+    diff = cv2.absdiff(roi, np.full_like(roi, bg))
+    peak = float(np.max(diff))
+    if peak < cfg["chevron_min_contrast"]:
+        return False
+    for frac in (0.35, 0.60):
+        mask = (diff >= max(cfg["chevron_min_contrast"], frac * peak)).astype(np.uint8)
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        for i in range(1, n):
+            X, Y, W, L, A = map(int, stats[i])
+            center = Y + L / 2
+            box = [X + x0, Y + y0, W, L]
+            if not (
+                0.22 * H <= W <= 0.95 * H
+                and 0.14 * H <= L <= 0.75 * H
+                and 0.75 <= W / L <= 3.4
+                and abs(center - roi.shape[0] / 2) <= 0.35 * H
+                and 0.18 <= A / (W * L) <= 0.83
+            ):
                 continue
-            x2, y2, w2, h2 = c2["bbox"]
-            if abs(y1 - y2) <= y_tol and abs(h1 - h2) <= y_tol:
-                strip.append((j, c2))
-        if len(strip) < 2:
-            continue
-        strip.sort(key=lambda p: p[1]["bbox"][0])
-        coherent = [strip[0]]
-        for k in range(1, len(strip)):
-            px, _, pw, _ = coherent[-1][1]["bbox"]
-            cx, _, _, _ = strip[k][1]["bbox"]
-            if -2.0 * scale <= (cx - (px + pw)) <= max_gap:
-                coherent.append(strip[k])
-        if len(coherent) < 2:
-            continue
-        # Additional tab-specific visual evidence: interior luma variation
-        # (visual tab structure) — not just alignment.
-        lumas = [_sample_interior_and_surround_luma(gray, it["bbox"], scale=scale)[0]
-                 for _, it in coherent]
-        has_luma_variation = (max(lumas) - min(lumas)) >= 6.0
-        if has_luma_variation:
-            for idx, _ in coherent:
-                tab_indices.add(idx)
-                used.add(idx)
-    return tab_indices
+            if X == 0 or X + W == roi.shape[1] or Y == 0 or Y + L == roi.shape[0]:
+                continue
+            if any(
+                intersection(box, t["bbox"]) > 0.45 * W * L
+                and t["text"] not in ("▼", "▾", "⌄", "˅")
+                for t in ocr
+            ):
+                continue
+            blob = labels[Y : Y + L, X : X + W] == i
+            rows = np.sum(blob, axis=1)
+            coords = [np.flatnonzero(r) for r in blob]
+            spans = [int(a[-1] - a[0] + 1) if len(a) else 0 for a in coords]
+            cut = max(1, L // 3)
+            top = float(np.mean(spans[:cut]))
+            bottom = float(np.mean(spans[-cut:]))
+            if (
+                top >= bottom * 1.35
+                and top >= W * 0.60
+                and spans[-1] <= max(2, 0.55 * W)
+            ):
+                return True
+    return False
 
 
-# ---------------------------------------------------------------------------
-# Button vs. input classification
-# ---------------------------------------------------------------------------
-
-def _classify_button_vs_input(
-    bbox, gray, interior_text, interior_ocr, left_label,
-    straddled_prefix, detected_theme, scale=1.0,
-):
-    x, y, w, h = bbox
-    aspect = w / float(h)
-
-    # Improved rules:
-    # - Do NOT classify every one- or two-character value as a button.
-    #   Preserve numeric and single-character field values as their own type.
-    # - Button keywords are supporting evidence only.
-    # - Short symbol buttons matched explicitly.
-    # - Do not classify ordinary horizontal button rows as tabs (handled
-    #   by _detect_tab_strips which requires structural evidence).
-
-    full_text = straddled_prefix if straddled_prefix else interior_text
-
-    if straddled_prefix:
-        return "text_input"
-
-    # Short symbol buttons matched explicitly — only classify as button if
-    # there's actual visual button structure evidence (not just the symbol).
-    # Remove the assumption that every one- or two-character value is a button;
-    # preserve numeric and single-character field values as their own type.
-    if interior_text and len(interior_text.strip()) <= SHORT_SYMBOL_MAX_LEN:
-        # Only treat as button if it is not a pure numeric value
-        stripped = interior_text.strip().lower()
-        if stripped.isdigit() or stripped in ("x", "×"):
-            # Numeric field value — preserve, not a button
-            return "text_input"
-        if stripped in ("+", "-"):
-            # Symbol buttons (+/-) may be buttons, validate further below
-            pass
-        # Only classify as button if it has a button keyword or explicit symbol
-        # button pattern and visual evidence
-        if not BUTTON_HINT_RE.search(interior_text):
-            # Pure symbol without button context → preserve as value
-            return "text_input"
-        _, sl = _sample_interior_and_surround_luma(gray, bbox, scale=scale)
-        if 1.2 <= aspect <= 7.0 and left_label is None:
-            return "button"
-
-    # Button hint detection with keyword as supporting evidence only
-    if interior_text and BUTTON_HINT_RE.search(interior_text) and not left_label:
-        return "button"
-
-    input_score, button_score = 0.0, 0.0
-
-    if interior_ocr:
-        min_tx = min(t["bbox"][0] for t in interior_ocr)
-        max_tx = max(t["bbox"][0] + t["bbox"][2] for t in interior_ocr)
-        left_pad = min_tx - x
-        right_pad = (x + w) - max_tx
-        if left_pad <= max(18.0 * scale, w * 0.14) and right_pad > left_pad * 1.6:
-            input_score += 2.0
-        elif abs(left_pad - right_pad) <= max(16.0 * scale, w * 0.18):
-            button_score += 2.2
-    else:
-        input_score += 1.5
-
-    if left_label is not None:
-        input_score += 2.0
-    else:
-        button_score += 1.2
-
-    il, sl = _sample_interior_and_surround_luma(gray, bbox, scale=scale)
-    fill_diff = abs(il - sl)
-    if detected_theme == "light":
-        if il >= 235 and fill_diff >= 8 and left_label is not None:
-            input_score += 1.0
-        elif fill_diff >= 8 and 1.2 <= aspect <= 7.0 and left_label is None:
-            button_score += 1.2
-    else:
-        if fill_diff >= 8 and 1.2 <= aspect <= 7.0 and not left_label:
-            button_score += 1.2
-
-    if aspect > 7.5 and left_label is not None:
-        input_score += 1.5
-    elif 1.0 <= aspect <= 7.0 and left_label is None:
-        button_score += 0.8
-
-    return "text_input" if input_score >= button_score else "button"
+def _containers(candidates, H):
+    containers = []
+    leaves = []
+    for c in candidates:
+        b = c["bbox"]
+        x, y, w, h = b
+        children = [
+            d
+            for d in candidates
+            if d is not c and d["area"] < c["area"] * 0.65 and _is_inside(d["bbox"], b)
+        ]
+        # A long one-row bar is not a panel just because its width is large.
+        is_container = (
+            h > 2.65 * H
+            and len(children) >= 2
+            and any(d["bbox"][3] >= 0.6 * H for d in children)
+        )
+        if is_container:
+            containers.append(c)
+        else:
+            leaves.append(c)
+    return containers, leaves
 
 
-# ---------------------------------------------------------------------------
-# Main classification
-# ---------------------------------------------------------------------------
+def _tabs(leaves, containers, owned, gray, H, cfg):
+    """Require neighboring captions and connection to a common panel boundary."""
+    eligible = [
+        c
+        for c in leaves
+        if owned[c["candidate_id"]]
+        and 0.9 * H <= c["bbox"][3] <= cfg["row_max_h"] * H
+        and c["bbox"][2] > 1.4 * H
+    ]
+    result = set()
+    for panel in containers:
+        X, Y, W, L = panel["bbox"]
+        row = []
+        for c in eligible:
+            x, y, w, h = c["bbox"]
+            if (
+                abs(y + h - Y) <= 0.35 * H
+                and x >= X - 0.4 * H
+                and x + w <= X + W + 0.4 * H
+            ):
+                row.append(c)
+        row.sort(key=lambda c: (c["bbox"][0], c["bbox"][1]))
+        runs = []
+        run = []
+        for c in row:
+            if run:
+                a = run[-1]["bbox"]
+                b = c["bbox"]
+                gap = b[0] - a[0] - a[2]
+                if not (
+                    -0.15 * H <= gap <= cfg["tab_gap_h"] * H
+                    and abs(a[1] - b[1]) <= 0.3 * H
+                ):
+                    runs.append(run)
+                    run = []
+            run.append(c)
+        if run:
+            runs.append(run)
+        for run in runs:
+            if len(run) < 2:
+                continue
+            # At least one tab blends into the panel more closely than a sibling.
+            colors = [_fill(gray, c["bbox"], H)[0] for c in run]
+            px = min(gray.shape[1] - 1, max(0, X + int(0.5 * H)))
+            py = min(gray.shape[0] - 1, max(0, Y + int(0.5 * H)))
+            panel_fill = float(
+                np.median(
+                    gray[
+                        py : min(gray.shape[0], py + max(1, int(H))),
+                        px : min(gray.shape[1], px + max(1, int(H))),
+                    ]
+                )
+            )
+            diffs = [abs(v - panel_fill) for v in colors]
+            if max(diffs) - min(diffs) >= 6 and min(diffs) <= 12:
+                result.update(c["candidate_id"] for c in run)
+    return result
+
 
 def run_geometry_and_classify(
     bgr_or_gray_img,
@@ -294,434 +216,343 @@ def run_geometry_and_classify(
     detected_theme="light",
     text_height=14.0,
     geometry_config=None,
+    visual_text_height=None,
+    calibration_reliable=None,
+    geometry_calibration=None,
 ):
-    """
-    S4 Geometry and Classification Stage.
-
-    Args:
-        bgr_or_gray_img: Screenshot image (BGR uint8 or grayscale)
-        border_img: Edge map from S3 preprocessing (uint8)
-        initial_labels: Legacy OCR labels
-        raw_ocr_items: Raw OCR observations with source_ids
-        phrase_items: Grouped OCR phrases
-        detected_theme: "light" or "dark"
-        text_height: Text height from S2
-        geometry_config: Optional geometry detection parameters
-
-    Returns:
-        Dict with candidates and classified elements
-    """
-    # Input validation
-    if bgr_or_gray_img is None or bgr_or_gray_img.size == 0:
-        raise ValueError("Expected a non-empty image array.")
-    if border_img is None or border_img.ndim != 2 or border_img.size == 0:
-        raise ValueError("Expected a non-empty 2D binary edge map.")
-    if border_img.shape[:2] != bgr_or_gray_img.shape[:2]:
-        raise ValueError("Edge map dimensions must match screenshot dimensions.")
-    if text_height <= 0:
-        raise ValueError("text_height must be positive.")
+    gray = gray_image(bgr_or_gray_img)
+    ih, iw = gray.shape
+    if not isinstance(border_img, np.ndarray) or border_img.shape != gray.shape:
+        raise ValueError("Edge map dimensions must match screenshot")
     if detected_theme not in ("light", "dark"):
-        raise ValueError("detected_theme must be 'light' or 'dark'")
-
-    gray = (cv2.cvtColor(bgr_or_gray_img, cv2.COLOR_BGR2GRAY)
-            if bgr_or_gray_img.ndim == 3 else bgr_or_gray_img)
-    img_h, img_w = gray.shape[:2]
-    scale = max(0.6, float(text_height) / 14.0)
-    pad_y = max(4, int(round(6 * scale)))
-
-    # Merge geometry config with defaults
-    candidate_config = {
-        "min_width": DEFAULT_MIN_WIDTH,
-        "min_area": DEFAULT_MIN_AREA,
-        "max_angle_deg": DEFAULT_MAX_ANGLE_DEG,
-        "min_rectangularity": DEFAULT_MIN_RECTANGULARITY,
-        "max_stroke_cv": DEFAULT_MAX_STROKE_CV,
-    }
-    candidate_config.update(geometry_config or {})
-    candidates = detect_geometry_candidates(
-        border_img, text_height=text_height, **candidate_config
+        raise ValueError("Invalid detected_theme")
+    cfg, ignored = resolve_config(geometry_config)
+    if geometry_calibration is not None:
+        cfg, _ = resolve_config({**cfg, "geometry_calibration": geometry_calibration})
+    items = []
+    rejected = 0
+    ocr_source = "none"
+    for source_name, source_items in (
+        ("raw_ocr_items", raw_ocr_items),
+        ("phrase_items", phrase_items),
+        ("initial_labels", initial_labels),
+    ):
+        if source_items is None:
+            continue
+        normalized, source_rejected = normalize(source_items, iw, ih)
+        rejected += source_rejected
+        if normalized:
+            items = normalized
+            ocr_source = source_name
+            break
+    H, cal = calibrate(
+        gray, items, text_height, visual_text_height, calibration_reliable, cfg
     )
-
-    # --- Validate OCR items and deep copy to avoid mutating original S2 data ---
-    word_items = list(raw_ocr_items or phrase_items or initial_labels or [])
-    validated_items = []
-    for i, it in enumerate(word_items):
-        if not isinstance(it, dict):
-            raise ValueError(f"OCR item {i} must be a dictionary")
-        if "bbox" not in it:
-            raise ValueError(f"OCR item {i} missing 'bbox' field")
-        if "text" not in it:
-            raise ValueError(f"OCR item {i} missing 'text' field")
-        validated = copy.deepcopy(it)
-        # Normalize confidence - preserve None, reject malformed, don't default to 1.0
-        conf = validated.get("confidence")
-        if conf is not None:
-            try:
-                conf = float(conf)
-                if not np.isfinite(conf) or conf < 0.0 or conf > 1.0:
-                    validated["confidence"] = None
-                else:
-                    validated["confidence"] = conf
-            except (TypeError, ValueError):
-                validated["confidence"] = None
-        else:
-            validated["confidence"] = None
-        validated_items.append(validated)
-    word_items = validated_items
-
-    used_word_indices = set()
-
-    # Identify containers vs leaves
-    child_counts = [0] * len(candidates)
-    for i, co in enumerate(candidates):
-        ox, oy, ow, oh = co["bbox"]
-        oa = ow * oh
-        for j, ci in enumerate(candidates):
-            if i == j:
-                continue
-            ix, iy, iw, ih = ci["bbox"]
-            if (iw * ih) < oa * 0.85 and _is_inside(ci["bbox"], co["bbox"], pad=1):
-                child_counts[i] += 1
-
-    leaf_indices, container_indices = [], []
-    for i, c in enumerate(candidates):
-        if c["type"] == "panel" or child_counts[i] >= 2:
-            container_indices.append(i)
-        else:
-            leaf_indices.append(i)
-
-    leaf_indices.sort(key=lambda i: (
-        candidates[i]["bbox"][1] // max(1, int(round(text_height * 0.5))),
-        candidates[i]["bbox"][0],
-        candidates[i]["area"],
-    ))
-
-    tab_indices = _detect_tab_strips(candidates, gray, scale=scale, detected_theme=detected_theme)
-
-    # Pass 1: slice OCR per leaf
-    leaf_records = []
-    for idx in leaf_indices:
-        cand = candidates[idx]
-        inside_text, straddled, inside_ocr, matched = _slice_ocr_for_box(
-            cand["bbox"], word_items, pad_y=pad_y, min_overlap=DEFAULT_MIN_OVERLAP
+    diag = {
+        "calibration": cal,
+        "ignored_legacy_config_keys": ignored,
+        "invalid_or_duplicate_ocr": rejected,
+        "ocr_source": ocr_source,
+    }
+    candidates = detect_geometry_candidates(
+        border_img,
+        gray,
+        text_height=H,
+        geometry_config={**cfg, "geometry_calibration": 1.0},
+        ocr_items=items,
+        diagnostics=diag,
+    )
+    # Suppress internal glyph/symbol fragments (arrow, checkmark, radio dot).
+    # Preserve real small controls inside panels; only use one-row outer boxes.
+    candidates = [
+        c
+        for c in candidates
+        if not (
+            max(c["bbox"][2:]) <= 1.3 * H
+            and any(
+                d is not c
+                and d["area"] >= 2.1 * c["area"]
+                and d["bbox"][3] <= 3 * H
+                and intersection(
+                    c["bbox"],
+                    [
+                        d["bbox"][0] - H * 0.25,
+                        d["bbox"][1] - H * 0.25,
+                        d["bbox"][2] + H * 0.5,
+                        d["bbox"][3] + H * 0.5,
+                    ],
+                )
+                >= 0.55 * c["area"]
+                for d in candidates
+            )
         )
-        used_word_indices.update(matched)
-        leaf_records.append({
-            "cand_idx": idx, "cand": cand,
-            "inside_text": inside_text,
-            "straddled_prefix": straddled,
-            "inside_ocr": inside_ocr,
-        })
-
-    rem_words = [it for idx, it in enumerate(word_items) if idx not in used_word_indices]
-    label_phrases = _group_remaining_ocr_items(rem_words, set(), text_height=text_height)
-    consumed_labels = set()
+    ]
+    # Morphology can attach an above-field caption to an otherwise closed box.
+    # Reject weak one-row wrappers that share the bottom and side edges with
+    # a substantially better closed proposal, rather than assigning its text twice.
+    wrappers = set()
+    for c in candidates:
+        x, y, w, h = c["bbox"]
+        if h > 5 * H or c["side_coverage"]["top"] >= cfg["side_coverage"]:
+            continue
+        for d in candidates:
+            X, Y, W, L = d["bbox"]
+            if d is c or d["strong_sides"] < 4 or d["quality"] < c["quality"] + 0.18:
+                continue
+            if (
+                _is_inside(d["bbox"], c["bbox"], pad=0.2 * H)
+                and abs(x - X) <= 0.35 * H
+                and abs(x + w - X - W) <= 0.35 * H
+                and abs(y + h - Y - L) <= 0.35 * H
+                and Y - y > 0.4 * H
+            ):
+                wrappers.add(c["candidate_id"])
+                break
+    candidates = [c for c in candidates if c["candidate_id"] not in wrappers]
+    diag["weak_wrappers_removed"] = len(wrappers)
+    containers, leaves = _containers(candidates, H)
+    redundant = set()
+    for c in containers:
+        for d in containers:
+            if c is d or c["area"] <= d["area"]:
+                continue
+            overlap = intersection(c["bbox"], d["bbox"])
+            if overlap / c["area"] < 0.88:
+                continue
+            cc = {q["candidate_id"] for q in leaves if _is_inside(q["bbox"], c["bbox"])}
+            dc = {q["candidate_id"] for q in leaves if _is_inside(q["bbox"], d["bbox"])}
+            if cc and cc == dc:
+                redundant.add(c["candidate_id"])
+    containers = [c for c in containers if c["candidate_id"] not in redundant]
+    candidates = [c for c in candidates if c["candidate_id"] not in redundant]
+    diag["redundant_containers_removed"] = len(redundant)
+    for c in leaves:
+        x, y, w, h = c["bbox"]
+        c["is_toggle_size"] = (
+            0.72 <= w / h <= 1.38 and max(w, h) <= cfg["max_small_h"] * H
+        )
+    owned, rem, ambiguous = assign_ocr(items, leaves, H, cfg)
+    # Keep ambiguous OCR visible, but do not feed it into label matching or field values.
+    amb_ids = {a["observation_id"] for a in ambiguous}
+    amb_cands = {k for a in ambiguous for k in a["candidate_ids"]}
+    clean = [t for t in rem if t["observation_id"] not in amb_ids]
+    unresolved = [t for t in rem if t["observation_id"] in amb_ids]
+    phrases = group(clean, H, cfg, [c["bbox"] for c in leaves])
+    used = set()
+    titles = {}
+    # Reserve actual boundary-crossing titles before associating field labels.
+    for c in sorted(containers, key=lambda c: c["area"]):
+        x, y, w, h = c["bbox"]
+        opts = []
+        for i, p in enumerate(phrases):
+            if i in used:
+                continue
+            X, Y, W, L = p["bbox"]
+            delta = abs(cy(p["bbox"]) - y)
+            if (
+                x - 0.35 * H <= X <= x + min(w * 0.5, 4 * H)
+                and X + W <= x + w
+                and delta <= cfg["title_gap_h"] * H
+            ):
+                opts.append((delta / H + max(0, X - x) / max(w, 1), i))
+        if opts:
+            _, i = min(opts)
+            titles[c["candidate_id"]] = phrases[i]
+            used.add(i)
+    available = [p for i, p in enumerate(phrases) if i not in used]
+    index_map = [i for i in range(len(phrases)) if i not in used]
+    tabs = _tabs(leaves, containers, owned, gray, H, cfg)
+    # Don't consume labels for known tabs.
+    assignments, _, label_ambiguities = associate(
+        [c for c in leaves if c["candidate_id"] not in tabs],
+        available,
+        containers,
+        H,
+        cfg,
+        owned,
+    )
     elements = []
 
-    # Pass 2: classify leaves
-    for rec in leaf_records:
-        cand = rec["cand"]
-        wbbox = cand["bbox"]
-        w, h = wbbox[2], wbbox[3]
-        aspect = w / float(h)
-        inside_text = rec["inside_text"]
-        straddled = rec["straddled_prefix"]
-        inside_ocr = rec["inside_ocr"]
-
-        # Aggregate confidence from nullable values; preserve None when missing/invalid
-        conf = _aggregate_confidence_ocr(inside_ocr)
-
-        is_square = (0.72 <= aspect <= 1.38
-                     and 15 <= w <= max(48, int(round(1.9 * text_height)))
-                     and 15 <= h <= max(48, int(round(1.9 * text_height))))
-
-        # =================== CHECKBOX / ICON BUTTON LOGIC ===================
-        # Only applies to square-ish small controls
-        if is_square:
-            # Reconstruct full text from any split OCR (straddled + inside).
-            full_text = " ".join(filter(None, [straddled, inside_text])).strip()
-
-            # Short symbol or explicit button-hint text → button
-            # Do NOT force unlabeled square geometry into button classification
-            is_button_text = bool(
-                full_text and (
-                    len(full_text) <= SHORT_SYMBOL_MAX_LEN
-                    or BUTTON_HINT_RE.search(full_text)
-                )
-            )
-
-            if is_button_text:
-                elements.append({
-                    "element_id": len(elements),
-                    "type": "button",
-                    "source": "geometry+ocr",
-                    "bbox": list(wbbox),
-                    "ocr_bbox": list(wbbox),
-                    "text": full_text,
-                    "label": None,
-                    "confidence": conf,
-                    "classification_evidence": {
-                        "has_interior_text": bool(inside_text),
-                        "has_left_label": False,
-                        "has_straddled_prefix": bool(straddled),
-                        "aspect_ratio": aspect,
-                    },
-                })
-                continue
-
-            # Long text came from a straddled OCR → checkbox with that text as label
-            if full_text:
-                # Support checked and unchecked checkbox appearances
-                elements.append({
-                    "element_id": len(elements),
-                    "type": "checkbox",
-                    "source": "geometry+ocr",
-                    "bbox": list(wbbox),
-                    "ocr_bbox": list(wbbox),
-                    "text": "",
-                    "label": full_text,
-                    "confidence": conf,
-                    "classification_evidence": {
-                        "has_interior_text": bool(inside_text),
-                        "has_left_label": False,
-                        "has_straddled_prefix": bool(straddled),
-                        "aspect_ratio": aspect,
-                    },
-                })
-                continue
-
-            # No text inside → look for label to the right
-            lbl_idx, right_lbl = _find_checkbox_right_label(
-                wbbox, label_phrases, text_height=text_height
-            )
-            if right_lbl is not None:
-                consumed_labels.add(lbl_idx)
-                elements.append({
-                    "element_id": len(elements),
-                    "type": "checkbox",
-                    "source": "geometry+ocr",
-                    "bbox": list(wbbox),
-                    "ocr_bbox": list(wbbox),
-                    "text": "",
-                    "label": right_lbl["text"],
-                    "confidence": right_lbl.get("confidence"),
-                    "classification_evidence": {
-                        "has_interior_text": bool(inside_text),
-                        "has_left_label": False,
-                        "has_straddled_prefix": bool(straddled),
-                        "aspect_ratio": aspect,
-                    },
-                })
-            else:
-                # No text, no label → unknown control (not forced into button)
-                # Keep actual checked/selected state inference in S5.
-                # ocr_bbox is an independent copy of widget geometry since no
-                # measured OCR geometry exists for this element.
-                elements.append({
-                    "element_id": len(elements),
-                    "type": "unknown_control",
-                    "source": "geometry",
-                    "bbox": list(wbbox),
-                    "ocr_bbox": list(wbbox),
-                    "text": "",
-                    "label": None,
-                    "confidence": None,
-                    "classification_evidence": {
-                        "has_interior_text": bool(inside_text),
-                        "has_left_label": False,
-                        "has_straddled_prefix": bool(straddled),
-                        "aspect_ratio": aspect,
-                        "ambiguity": "unlabeled_small_square_no_text_no_label",
-                    },
-                })
-            continue
-
-        # =================== TAB CLASSIFICATION ===================
-        # Tab classification now requires actual tab-specific visual or structural evidence
-        if rec["cand_idx"] in tab_indices:
-            elements.append({
-                "element_id": len(elements),
-                "type": "tab",
-                "source": "geometry+ocr" if inside_text else "geometry",
-                "bbox": list(wbbox),
-                "ocr_bbox": list(wbbox),
-                "text": inside_text,
-                "label": None,
-                "confidence": conf,
-                "classification_evidence": {
-                    "has_interior_text": bool(inside_text),
-                    "has_left_label": False,
-                    "has_straddled_prefix": bool(straddled),
-                    "aspect_ratio": aspect,
-                    "ambiguity": None,
-                },
-            })
-            continue
-
-        # =================== TALL BOX / LABEL ===================
-        if cand["type"] == "tall_box":
-            lbl_idx, left_lbl = _find_adjacent_left_label(wbbox, label_phrases, scale=scale)
-            if lbl_idx is not None:
-                consumed_labels.add(lbl_idx)
-            label_val = straddled or (left_lbl["text"] if left_lbl else None)
-            lbl_str = label_val or ""
-            # Evaluate chevron / date / dropdown
-            is_date = bool(
-                DATE_LABEL_RE.search(lbl_str) or DATE_VALUE_RE.search(inside_text)
-            )
-            elem_type = "date_input" if is_date else "dropdown"
-            elements.append({
-                "element_id": len(elements),
-                "type": elem_type,
-                "source": "geometry+ocr" if (inside_text or label_val) else "geometry",
-                "bbox": list(wbbox),
-                "ocr_bbox": list(wbbox),
-                "text": inside_text,
-                "label": label_val,
-                "confidence": conf or (left_lbl.get("confidence") if left_lbl else None),
-                "classification_evidence": {
-                    "has_interior_text": bool(inside_text),
-                    "has_left_label": left_lbl is not None,
-                    "has_straddled_prefix": bool(straddled),
-                    "aspect_ratio": aspect,
-                    "ambiguity": None,
-                },
-            })
-            continue
-
-        # =================== GENERAL SINGLE-ROW BOX ===================
-        lbl_idx, left_lbl = _find_adjacent_left_label(wbbox, label_phrases, scale=scale)
-
-        is_inside_too_long = bool(
-            inside_ocr and inside_ocr[0]["bbox"][2] > (w * 1.5)
-        )
-
-        elem_type = _classify_button_vs_input(
-            bbox=wbbox, gray=gray,
-            interior_text=inside_text if not is_inside_too_long else "",
-            interior_ocr=inside_ocr,
-            left_label=left_lbl,
-            straddled_prefix=straddled,
-            detected_theme=detected_theme,
-            scale=scale,
-        )
-
-        # After classification, evaluate chevron / date / dropdown
-        if elem_type in ("text_input", "dropdown", "date_input"):
-            if straddled:
-                label_val = straddled
-            elif lbl_idx is not None:
-                consumed_labels.add(lbl_idx)
-                label_val = left_lbl["text"]
-            else:
-                label_val = None
-        else:
-            label_val = None
-
-        # Button text splitting — only if button
-        if elem_type == "button" and inside_ocr:
-            inside_text = _split_text_for_buttons(
-                inside_text, wbbox, inside_ocr[0]["bbox"]
-            )
-
-        # Date chevron detection
-        if elem_type == "text_input":
-            lbl_str = label_val or ""
-            is_date = bool(
-                DATE_LABEL_RE.search(lbl_str) or DATE_VALUE_RE.search(inside_text)
-            )
-            if _has_right_chevron(gray, wbbox, detected_theme, scale=scale):
-                elem_type = "date_input" if is_date else "dropdown"
-            elif is_date:
-                elem_type = "date_input"
-
-        # Compute OCR confidence for interior items
-        ic = _aggregate_confidence_ocr(inside_ocr)
-
-        elements.append({
+    def emit(kind, c=None, text="", label=None, obs=(), anchor=None, evidence=None):
+        b = list(c["bbox"] if c else union_bbox([t["bbox"] for t in obs]))
+        ob = union_bbox([t["bbox"] for t in obs]) if obs else None
+        anchor_obs = anchor["observations"] if anchor else []
+        el = {
             "element_id": len(elements),
-            "type": elem_type,
-            "source": "geometry+ocr" if (inside_text or label_val) else "geometry",
-            "bbox": list(wbbox),
-            "ocr_bbox": list(wbbox),
-            "text": inside_text,
-            "label": label_val,
-            "confidence": ic or (left_lbl.get("confidence") if left_lbl else None),
-            "classification_evidence": {
-                "has_interior_text": bool(inside_text),
-                "has_left_label": left_lbl is not None,
-                "has_straddled_prefix": bool(straddled),
-                "aspect_ratio": aspect,
-            },
-        })
+            "type": kind,
+            "bbox": b,
+            "bbox_norm": [
+                round(b[0] / iw, 4),
+                round(b[1] / ih, 4),
+                round(b[2] / iw, 4),
+                round(b[3] / ih, 4),
+            ],
+            "ocr_bbox": list(ob) if ob else list(b),
+            "ocr_bbox_is_fallback": ob is None,
+            "text": text,
+            "label": label,
+            "confidence": confidence(obs or anchor_obs),
+            "source": (
+                "geometry+ocr" if c and (obs or anchor) else "geometry" if c else "ocr"
+            ),
+            "candidate_id": c["candidate_id"] if c else None,
+            "ocr_observation_ids": [t["observation_id"] for t in obs],
+            "ocr_source_ids": [s for t in obs for s in t["source_ids"]],
+            "label_bbox": list(anchor["bbox"]) if anchor else None,
+            "label_observation_ids": [t["observation_id"] for t in anchor_obs],
+            "label_source_ids": [s for t in anchor_obs for s in t["source_ids"]],
+            "classification_evidence": evidence or {},
+        }
+        elements.append(el)
 
-    # =================== CONTAINERS ===================
-    for idx in container_indices:
-        wbbox = candidates[idx]["bbox"]
-        title_idx, title_item = _find_top_left_group_title(wbbox, label_phrases, scale=scale)
-        if title_idx is not None:
-            consumed_labels.add(title_idx)
-            elements.append({
-                "element_id": len(elements),
-                "type": "group_box", "source": "geometry+ocr",
-                "bbox": list(wbbox), "ocr_bbox": list(wbbox),
-                "text": title_item["text"], "label": title_item["text"],
-                "confidence": title_item.get("confidence"),
-                "classification_evidence": {
-                    "has_interior_text": False,
-                    "has_left_label": False,
-                    "has_straddled_prefix": False,
-                    "aspect_ratio": 0.0,
-                    "ambiguity": None,
-                },
-            })
+    for c in leaves:
+        k = c["candidate_id"]
+        b = c["bbox"]
+        x, y, w, h = b
+        obs = owned[k]
+        text = " ".join(t["text"] for t in obs)
+        a = assignments.get(k)
+        anchor = available[a[0]] if a else None
+        e = {
+            "aspect_ratio": w / h,
+            "has_interior_text": bool(text),
+            "has_left_label": bool(a and a[1] == "left"),
+            "has_straddled_prefix": False,
+            "ambiguity": None,
+            "geometry_quality": c["quality"],
+            "circular": c["circular"],
+            "anchor_direction": a[1] if a else None,
+            "ocr_ambiguous": k in amb_cands,
+        }
+        chevron = _chevron(gray, b, H, obs, cfg)
+        e["chevron"] = chevron
+        if obs:
+            ob = union_bbox([t["bbox"] for t in obs])
+            lp = ob[0] - x
+            rp = x + w - ob[0] - ob[2]
+            centered = abs(lp - rp) <= 1.0 * H
+            left_aligned = lp <= 0.55 * H and rp - lp >= 0.55 * H
         else:
-            elements.append({
-                "element_id": len(elements),
-                "type": "panel", "source": "geometry",
-                "bbox": list(wbbox), "ocr_bbox": list(wbbox),
-                "text": "", "label": None,
-                "confidence": None,
-                "classification_evidence": {
-                    "has_interior_text": False,
-                    "has_left_label": False,
-                    "has_straddled_prefix": False,
-                    "aspect_ratio": 0.0,
-                    "ambiguity": None,
-                },
-            })
-
-    # =================== LEFTOVER LABELS ===================
-    for l_idx, phrase in enumerate(label_phrases):
-        if l_idx in consumed_labels:
-            continue
-        elements.append({
-            "element_id": len(elements),
-            "type": "label", "source": "ocr",
-            "bbox": list(phrase["bbox"]), "ocr_bbox": list(phrase["bbox"]),
-            "text": phrase["text"], "label": None,
-            "confidence": phrase.get("confidence"),
-            "classification_evidence": {
-                "has_interior_text": False,
-                "has_left_label": False,
-                "has_straddled_prefix": False,
-                "aspect_ratio": 0.0,
-                "ambiguity": None,
-            },
-        })
-
-    # Sort by position and reassign element_ids
-    elements.sort(key=lambda e: (e["bbox"][1], e["bbox"][0]))
-    for i, el in enumerate(elements):
-        el["element_id"] = i
-
+            centered = left_aligned = False
+        e.update(centered_text=centered, left_aligned_text=left_aligned)
+        if k in tabs:
+            kind = "tab"
+            anchor = None
+        elif text.strip() in SYMBOLS and centered and not chevron:
+            kind = "button"
+            anchor = None
+        elif chevron:
+            kind = (
+                "date_input"
+                if _valid_date(text) and anchor and DATE_HINT.search(anchor["text"])
+                else "dropdown"
+            )
+        elif c["is_toggle_size"] and anchor and a[1] == "right" and not text:
+            kind = "radio" if c["circular"] else "checkbox"
+        elif c["is_toggle_size"] and not text:
+            kind = "unknown_control"
+            e["ambiguity"] = "unlabeled_small_control"
+            anchor = None
+        elif (
+            anchor
+            and a[1] in ("left", "above")
+            and (left_aligned or not centered or not text)
+            and not (k in amb_cands)
+        ):
+            kind = (
+                "date_input"
+                if _valid_date(text) or (DATE_HINT.search(anchor["text"]) and not text)
+                else "text_input"
+            )
+        elif (
+            centered
+            and text
+            and not anchor
+            and not _valid_date(text)
+            and not text.isdigit()
+            and w / h >= 1.15
+        ):
+            # Centered captions are supporting evidence, not proof; a centered input can look identical.
+            if ACTION_HINT.search(text) or (
+                w <= 8 * H and w / h >= 1.3 and _fill(gray, b, H)[1] >= 6
+            ):
+                kind = "button"
+            else:
+                kind = "unknown_control"
+                e["ambiguity"] = "centered_caption_vs_input"
+        elif left_aligned and text and not anchor and w >= 3 * H:
+            kind = "date_input" if _valid_date(text) else "text_input"
+            e["ambiguity"] = "unanchored_field"
+        elif anchor and not c["is_toggle_size"] and not text and k not in amb_cands:
+            kind = "text_input"
+        else:
+            kind = "unknown_control"
+            e["ambiguity"] = "insufficient_type_evidence"
+        # For uncertain controls retain the proposed anchor but don't silently claim it.
+        if anchor and kind in (
+            "text_input",
+            "date_input",
+            "dropdown",
+            "checkbox",
+            "radio",
+        ):
+            used.add(index_map[a[0]])
+        else:
+            anchor = None
+        emit(kind, c, text, anchor["text"] if anchor else None, obs, anchor, e)
+    for c in containers:
+        t = titles.get(c["candidate_id"])
+        emit(
+            "group_box" if t else "panel",
+            c,
+            t["text"] if t else "",
+            t["text"] if t else None,
+            t["observations"] if t else [],
+            None,
+            {"ambiguity": None, "geometry_quality": c["quality"]},
+        )
+    for i, p in enumerate(phrases):
+        if i not in used:
+            emit(
+                "label",
+                text=p["text"],
+                obs=p["observations"],
+                evidence={"ambiguity": None},
+            )
+    for t in unresolved:
+        emit(
+            "label",
+            text=t["text"],
+            obs=[t],
+            evidence={"ambiguity": "unresolved_ocr_span"},
+        )
+    elements.sort(
+        key=lambda e: (
+            e["bbox"][1],
+            e["bbox"][0],
+            e["bbox"][2] * e["bbox"][3],
+            e["type"],
+        )
+    )
+    for i, e in enumerate(elements):
+        e["element_id"] = i
+    diag.update(
+        ambiguous_ocr=ambiguous,
+        ambiguous_labels=label_ambiguities,
+        unresolved_control_count=sum(e["type"] == "unknown_control" for e in elements),
+    )
     return {
-        "width": img_w,
-        "height": img_h,
+        "width": iw,
+        "height": ih,
         "text_height": float(text_height),
+        "geometry_text_height": H,
         "detected_theme": detected_theme,
+        "visual_text_height": visual_text_height,
+        "calibration_reliable": cal["calibration_reliable"],
         "candidate_count": len(candidates),
         "count": len(elements),
+        "text_glyphs_rejected": diag["text_glyphs_rejected"],
         "candidates": candidates,
         "elements": elements,
+        "diagnostics": diag,
     }

@@ -1,28 +1,30 @@
 {
   "main": {
-    "image_filename": "image.png",
+    "image_filenames": ["snapshot1.png", "snapshot2.png", "snapshot3.jpeg", "snapshot4.png"],
     "output_dir": "output",
     "output_filename_template": "{stem}_ui.json",
     "debug_dir": "debug",
     "save_debug": true,
     "debug_filename_templates": {
-      "stage1": "s1_{stem}.png",
-      "stage2": "s2_{stem}_ocr_{engine}.png",
-      "stage3": "s3_{stem}_preprocess.png",
-      "stage4": "s4_{stem}_classified.png",
-      "stage5": "s5_{stem}_states.png",
-      "stage6": "s6_{stem}_graph.png",
-      "stage7": "s7_{stem}_final.png"
+      "stage1_json": "s1_{stem}_{run_id}.json",
+      "stage2": "s2_ocr_{engine}_{stem}_{run_id}.png",
+      "stage3_borders": "s3_{stem}_borders_{run_id}.png",
+      "stage3_text_mask": "s3_{stem}_text_mask_{run_id}.png",
+      "stage4_candidates": "s4_{stem}_candidates_{run_id}.png",
+      "stage4_classified": "s4_{stem}_classified_{run_id}.png",
+      "stage5": "s5_{stem}_states_{run_id}.png",
+      "stage6": "s6_{stem}_graph_{run_id}.png",
+      "stage7": "s7_{stem}_final_{run_id}.png"
     },
     "debug_json_filename_templates": {
-      "stage0": "s0_{stem}.json",
-      "stage1": "s1_{stem}.json",
-      "stage2": "s2_{stem}.json",
-      "stage3": "s3_{stem}.json",
-      "stage4": "s4_{stem}.json",
-      "stage5": "s5_{stem}.json",
-      "stage6": "s6_{stem}_graph.json",
-      "stage7": "s7_{stem}.json"
+      "stage0": "s0_{stem}_{run_id}.json",
+      "stage1": "s1_{stem}_{run_id}.json",
+      "stage2": "s2_{stem}_{run_id}.json",
+      "stage3": "s3_{stem}_{run_id}.json",
+      "stage4": "s4_{stem}_{run_id}.json",
+      "stage5": "s5_{stem}_{run_id}.json",
+      "stage6": "s6_{stem}_graph_{run_id}.json",
+      "stage7": "s7_{stem}_{run_id}.json"
     }
   },
   "runtime": {
@@ -65,7 +67,6 @@
     "generate_text_mask": true
   },
   "s2_ocr": {
-    "engine": "rapidocr",
     "engines": ["tesseract", "rapidocr"],
     "lang": null,
     "min_confidence": 0.4,

@@ -127,7 +127,7 @@ Input height ≈ `1.5–2.2 × text_height`, checkbox ≈ `0.9–1.3 ×`, label 
 | **S6** | `s6_graph.py` | Anchor recovery · parent sections · Euclidean k-NN | `s6_graph.json` + vis |
 | **S7** | `s7_output.py` | Schema 1.0 packaging · normalized bbox · confidence scoring | `s7_<stem>.json` + final vis |
 
-Each stage writes a **JSON + PNG pair** into `debug/`.
+Each stage writes a **JSON + PNG pair** into `debug/<stem>/`, grouped by input image.
 
 ---
 
@@ -201,7 +201,7 @@ For every node, all other nodes are ranked by **center-to-center Euclidean dista
 | **Neighbor** | Grey solid line |
 | **Nodes** | Type-colored rectangles with `id:type` captions |
 
-Outputs: `debug/s6_graph.json` + `debug/s6_graph_vis.png`.
+Outputs: `debug/<stem>/s6_graph.json` + `debug/<stem>/s6_graph_vis.png`.
 
 > ⚠️ **`max_neighbors=100` on a 30-element screen will still only emit 3 edges per node** — the parameter is per-node, not global. Old bug, already resolved.
 
@@ -288,7 +288,7 @@ Draws only the **filtered, formatted** elements with state-aware colors:
 - 🟠 inputs · 🟣 dropdowns · 🟢 checked · 🔵 unchecked · 🟩 buttons · 🟦 tabs · 🟩 labels
 - Caption: `el_NNN <type> (<label prefix>)` or `[state]`
 
-Outputs: `debug/s7_<stem>.json` + `debug/s7_<stem>_final.png`.
+Outputs: `debug/<stem>/<stem>_ui.json` + `debug/<stem>/s7_<stem>_final_<run_id>.png`.
 
 ---
 
@@ -314,13 +314,14 @@ project/
 │   ├── benchmark_rapidocr.py
 │   └── benchmark_tesseract.py
 └── debug/
-    ├── s1_<stem>.json
-    ├── s2_<stem>.json + .png
-    ├── s3_<stem>.png + .json
-    ├── s4_<stem>.{json,png}
-    ├── s5_<stem>.json + .png
-    ├── s6_graph.json + s6_graph_vis.png
-    └── s7_<stem>.json + s7_<stem>_final.png
+    ├── snapshot1/
+    │   ├── s1_snapshot1_<run_id>.json
+    │   ├── s2_ocr_<engine>_snapshot1_<run_id>.png
+    │   ├── s3_snapshot1_borders_<run_id>.png
+    │   ├── s4_snapshot1_<run_id>.json
+    │   └── snapshot1_ui.json
+    └── snapshot2/
+        └── (artifacts for snapshot2)
 ```
 
 ---
@@ -328,16 +329,16 @@ project/
 ## 🚀 Quick Start
 
 ```bash
-# 1. Initialize once per process
-python -c "from src.s0_initialization import initialize_system; \
-           import json; initialize_system(json.load(open('config.json')))"
+# Process images sequentially; S0 initializes once for the batch.
+python3 main.py snapshot1.png snapshot2.png
 
-# 2. Run stages S1 → S7 (see orchestrator)
-python run_pipeline.py --image snapshot1.png
-
-# 3. Inspect the canonical output
-cat debug/s7_snapshot1.json | jq '.summary'
+# Inspect the first image's output
+cat debug/snapshot1/snapshot1_ui.json | jq '.summary'
 ```
+
+The default `main.image_filenames` in `config.json` contains both sample images.
+Set that value to any list of image paths, then run `python3 main.py` without
+positional arguments to process the configured batch.
 
 **Read the JSON, then read the PNG.** That is the whole debug loop.
 
@@ -350,7 +351,7 @@ cat debug/s7_snapshot1.json | jq '.summary'
 | `benchmark_rapidocr.py` | Cold init → first inference → 5 warm → 10 measured → per-stage avg + memory (`psutil`) |
 | `benchmark_tesseract.py` | First run + 3 warm runs |
 
-Outputs: `debug/benchmark_<engine>_<stem>.{json,png}` — full environment + `init_report` included.
+Outputs: `debug/<stem>/benchmark_<engine>_<stem>.{json,png}` — full environment + `init_report` included.
 
 > ⚡ **Adaptive resolution** (S2) is a **3–5× speedup** on 4K screenshots. Benchmark before touching it.
 

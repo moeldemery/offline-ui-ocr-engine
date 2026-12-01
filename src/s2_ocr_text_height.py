@@ -557,6 +557,7 @@ def estimate_text_height_from_ocr(ocr_items, fallback=14.0):
 
 def run_ocr_stage(
     bgr_img,
+    config=None,
     engine="tesseract",
     lang=None,
     min_confidence=0.40,
@@ -579,6 +580,8 @@ def run_ocr_stage(
 
     Args:
         bgr_img: NumPy uint8 BGR image (H, W, 3)
+        config: Optional full configuration dict (from config.json). If provided,
+                ocr settings are extracted from config["s2_ocr"] and config["runtime"]["ocr"].
         engine: "tesseract" or "rapidocr"
         lang: Tesseract language code(s)
         min_confidence: Minimum confidence threshold [0, 1]
@@ -597,6 +600,23 @@ def run_ocr_stage(
     Returns:
         Dictionary with OCR results, text height, phrases, and initial labels.
     """
+    # Extract settings from config if provided
+    if config is not None:
+        ocr_settings = config.get("s2_ocr", {})
+        runtime_ocr = config.get("runtime", {}).get("ocr", {})
+        # Use config values as defaults, but don't override explicit parameters
+        # Only use config engine if no explicit engine was provided (use sentinel)
+        if lang is None:
+            lang = ocr_settings.get("lang")
+        if min_confidence == 0.40:  # default not overridden
+            min_confidence = ocr_settings.get("min_confidence", 0.40)
+        if fallback_text_height == 14.0:  # default not overridden
+            fallback_text_height = ocr_settings.get("fallback_text_height", 14.0)
+        adaptive_resolution = runtime_ocr.get("adaptive_resolution", True)
+        max_long_side = runtime_ocr.get("max_long_side", 1600)
+        min_scaling_factor = runtime_ocr.get("min_scaling_factor", 0.5)
+        preserve_original_resolution = runtime_ocr.get("preserve_original_resolution", False)
+
     # Validate input
     img_h, img_w = _validate_bgr_image(bgr_img)
     engine_norm = _validate_config("tesseract" if engine is None else engine, min_confidence, fallback_text_height)
@@ -927,10 +947,10 @@ if __name__ == "__main__":
     import sys
     import json
     image_path = Path("snapshot1.png")
-    engine_name = "tesseract"  # "tesseract" or "rapidocr" - overrides config
+    engine_name = "rapidocr"  # "tesseract" or "rapidocr" - overrides config
     lang = None
 
-    debug_dir = Path(__file__).resolve().parent.parent / "debug"
+    debug_dir = Path(__file__).resolve().parent.parent / "debug" / image_path.stem
     debug_dir.mkdir(parents=True, exist_ok=True)
     output_path = debug_dir / f"s2_ocr_{engine_name}_{image_path.stem}.json"
     ocr_vis_path = debug_dir / f"s2_ocr_{engine_name}_{image_path.stem}.png"

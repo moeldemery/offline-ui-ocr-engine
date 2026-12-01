@@ -922,7 +922,7 @@ def save_state_visualization(
 if __name__ == "__main__":
     import sys
     image_path = Path("snapshot1.png")
-    debug_dir = Path(__file__).resolve().parent.parent / "debug"
+    debug_dir = Path(__file__).resolve().parent.parent / "debug" / image_path.stem
     debug_dir.mkdir(exist_ok=True)
     output_path = debug_dir / f"s5_{image_path.stem}.json"
     vis_path = debug_dir / f"s5_{image_path.stem}_states.png"

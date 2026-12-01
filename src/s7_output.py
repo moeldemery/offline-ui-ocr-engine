@@ -248,7 +248,7 @@ def save_final_visualization(
 
 if __name__ == "__main__":
     image_path = Path("snapshot1.png")
-    debug_dir = Path(__file__).resolve().parent.parent / "debug"
+    debug_dir = Path(__file__).resolve().parent.parent / "debug" / image_path.stem
     debug_dir.mkdir(parents=True, exist_ok=True)
 
     s5_path = debug_dir / "s5_{}.json".format(image_path.stem)

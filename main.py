@@ -3,6 +3,7 @@ import gc
 import json
 from pathlib import Path
 import time
+from datetime import datetime
 
 import cv2
 import numpy as np
@@ -14,10 +15,8 @@ from src.s0_initialization import initialize_system, get_ocr_engine, get_engine_
 from src.s1_detect_theme import detect_theme_from_image
 from src.s2_ocr_text_height import run_ocr_stage, estimate_text_height_from_ocr
 from src.s3_pre_process import build_border_map_from_array
-from src.s4_geometry_and_classify import (
-    run_geometry_and_classify,
-    save_classified_visualization,
-)
+from src.s4_modules.s4_classify import run_geometry_and_classify
+from src.s4_modules.s4_visualize import save_classified_visualization
 from src.s5_ui_state import infer_ui_states, save_state_visualization
 from src.s6_graph import build_ui_graph, draw_graph
 from src.s7_output import build_structured_ui_output, save_final_visualization
@@ -35,10 +34,28 @@ def _project_path(path):
     return path if path.is_absolute() else PROJECT_DIR / path
 
 
-def _write_stage_debug(out_dir, template, stem, payload):
+def _configured_image_paths(settings):
+    image_paths = settings.get("image_filenames")
+    if image_paths is None:
+        image_filename = settings.get("image_filename")
+        image_paths = [image_filename] if image_filename else []
+    if not isinstance(image_paths, list) or not image_paths:
+        raise ValueError("main.image_filenames must be a non-empty list")
+    if any(
+        not isinstance(image_path, (str, Path)) or not str(image_path).strip()
+        for image_path in image_paths
+    ):
+        raise ValueError("main.image_filenames must contain non-empty paths")
+    return [_project_path(image_path) for image_path in image_paths]
+
+
+def _write_stage_debug(out_dir, template, stem, payload, run_id=None):
     if not template:
         return
-    output_path = out_dir / template.format(stem=stem)
+    if run_id is not None:
+        output_path = out_dir / template.format(stem=stem, run_id=run_id)
+    else:
+        output_path = out_dir / template.format(stem=stem)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -73,7 +90,19 @@ def _estimate_scale_from_resolution(width, height, scale_config):
     )
 
 
-def run_pipeline(
+def _initialize_s0(config, ocr_engine):
+    if not ocr_engine:
+        initialize_system(config)
+        return
+
+    config_copy = dict(config)
+    config_copy["runtime"] = dict(config.get("runtime", {}))
+    config_copy["runtime"]["ocr"] = dict(config["runtime"].get("ocr", {}))
+    config_copy["runtime"]["ocr"]["engine"] = ocr_engine
+    initialize_system(config_copy)
+
+
+def _run_single_image_pipeline(
     image_path=None,
     output_json_path=None,
     ocr_engine=None,
@@ -83,6 +112,8 @@ def run_pipeline(
     save_debug=None,
     debug_dir=None,
     config=None,
+    initialize_s0=True,
+    image_output_folder=None,
 ):
     config = config or _load_config()
     settings = config["main"]
@@ -101,8 +132,16 @@ def run_pipeline(
     vis_templates = settings.get("debug_filename_templates", {})
     json_templates = settings.get("debug_json_filename_templates", {})
 
-    image_path = image_path or _project_path(settings["image_filename"])
-    ocr_engine = ocr_engine or ocr_settings["engine"]
+    if not image_path:
+        configured_images = _configured_image_paths(settings)
+        if len(configured_images) != 1:
+            raise ValueError(
+                "Multiple configured images require run_pipeline_batch()"
+            )
+        image_path = configured_images[0]
+    # Use runtime.ocr.engine as single source of truth
+    if ocr_engine is None:
+        ocr_engine = config["runtime"]["ocr"]["engine"]
     if lang is None:
         lang = ocr_settings["lang"]
     if theme_threshold is None:
@@ -115,8 +154,13 @@ def run_pipeline(
     total_start = time.perf_counter()
     src_path = Path(image_path)
     stem = src_path.stem
+    image_output_folder = image_output_folder or stem
 
-    out_dir = _project_path(debug_dir or settings["debug_dir"])
+    # Generate run_id for unique debug artifact naming
+    run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+
+    debug_root = _project_path(debug_dir or settings["debug_dir"])
+    out_dir = debug_root / image_output_folder
     if save_debug:
         out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -127,16 +171,9 @@ def run_pipeline(
         img_w, img_h, preprocessing_settings["resolution_scale"]
     )
 
-    # --- S0: System initialization (once per process) ---
-    # Use the requested OCR engine for initialization
-    if ocr_engine:
-        config_copy = dict(config)
-        config_copy["runtime"] = dict(config.get("runtime", {}))
-        config_copy["runtime"]["ocr"] = dict(config["runtime"].get("ocr", {}))
-        config_copy["runtime"]["ocr"]["engine"] = ocr_engine
-        runtime = initialize_system(config_copy)
-    else:
-        runtime = initialize_system(config)
+    # --- S0: System initialization ---
+    if initialize_s0:
+        _initialize_s0(config, ocr_engine)
     ocr_engine_instance = get_ocr_engine()
     engine_name = get_engine_name()
 
@@ -154,24 +191,32 @@ def run_pipeline(
             json_templates.get("stage1"),
             stem,
             s1_metrics,
+            run_id=run_id,
         )
 
     # --- S2: OCR pass (Tesseract default, RapidOCR switchable) ---
     # Pass pre-initialized OCR engine instance (only for RapidOCR)
-    ocr_engine_instance_for_stage = ocr_engine_instance if engine_name == "rapidocr" else None
+    ocr_engine_instance_for_stage = (
+        ocr_engine_instance if engine_name == "rapidocr" else None
+    )
     s2_ocr_result = run_ocr_stage(
         bgr,
+        config=config,
         engine=engine_name,
         lang=lang,
         min_confidence=ocr_settings["min_confidence"],
         fallback_text_height=ocr_settings["fallback_text_height"] * initial_scale,
         save_debug_image=save_debug,
         debug_image_path=(
-            out_dir
-            / vis_templates["stage2"].format(stem=stem, engine=ocr_engine)
-        )
-        if save_debug and "stage2" in vis_templates
-        else None,
+            (
+                out_dir
+                / vis_templates["stage2"].format(
+                    stem=stem, engine=engine_name, run_id=run_id
+                )
+            )
+            if save_debug and "stage2" in vis_templates
+            else None
+        ),
         ocr_engine_instance=ocr_engine_instance_for_stage,
     )
     if save_debug:
@@ -180,9 +225,12 @@ def run_pipeline(
             json_templates.get("stage2"),
             stem,
             s2_ocr_result,
+            run_id=run_id,
         )
 
-    estimated_text_h = s2_ocr_result.get("text_height") or estimate_text_height_from_ocr(
+    estimated_text_h = s2_ocr_result.get(
+        "text_height"
+    ) or estimate_text_height_from_ocr(
         s2_ocr_result.get("raw_items", []),
         fallback=ocr_settings["fallback_text_height"] * initial_scale,
     )
@@ -192,6 +240,7 @@ def run_pipeline(
     # geometry scale applied in S4.
     s3_result = build_border_map_from_array(
         bgr,
+        config=config,
         scale=initial_scale,
         theme_hint=detected_theme,
         canny_low=canny_low,
@@ -199,11 +248,19 @@ def run_pipeline(
         blackhat_thresh=blackhat_thresh,
         generate_text_mask=generate_text_mask,
         save_debug_images=save_debug,
-        debug_prefix=(
-            out_dir / vis_templates["stage3"].format(stem=stem, engine=engine_name)
-        )
-        if save_debug and "stage3" in vis_templates
-        else None,
+        debug_borders_path=(
+            (out_dir / vis_templates["stage3_borders"].format(stem=stem, run_id=run_id))
+            if save_debug and "stage3_borders" in vis_templates
+            else None
+        ),
+        debug_text_mask_path=(
+            (
+                out_dir
+                / vis_templates["stage3_text_mask"].format(stem=stem, run_id=run_id)
+            )
+            if save_debug and "stage3_text_mask" in vis_templates
+            else None
+        ),
     )
     border_img = s3_result["border_img"]
     if save_debug:
@@ -216,6 +273,7 @@ def run_pipeline(
                 for key, value in s3_result.items()
                 if key not in ("border_img", "text_mask")
             },
+            run_id=run_id,
         )
 
     # --- S4: Geometry detection and element classification ---
@@ -228,6 +286,8 @@ def run_pipeline(
         detected_theme=detected_theme,
         text_height=estimated_text_h,
         geometry_config=geometry_settings,
+        visual_text_height=s2_ocr_result.get("visual_text_height"),
+        calibration_reliable=s2_ocr_result.get("calibration_reliable"),
     )
     if save_debug:
         _write_stage_debug(
@@ -235,6 +295,7 @@ def run_pipeline(
             json_templates.get("stage4"),
             stem,
             s4_result,
+            run_id=run_id,
         )
 
     del border_img
@@ -242,11 +303,12 @@ def run_pipeline(
 
     s4_elements = s4_result.get("elements", [])
 
-    if save_debug and "stage4" in vis_templates:
+    if save_debug and "stage4_classified" in vis_templates:
         save_classified_visualization(
             bgr,
             s4_elements,
-            out_dir / vis_templates["stage4"].format(stem=stem),
+            out_dir
+            / vis_templates["stage4_classified"].format(stem=stem, run_id=run_id),
         )
 
     # --- S5: State inference (checked, filled, selected, active tab) ---
@@ -263,13 +325,14 @@ def run_pipeline(
             json_templates.get("stage5"),
             stem,
             s5_result,
+            run_id=run_id,
         )
 
     if save_debug and "stage5" in vis_templates:
         save_state_visualization(
             bgr,
             s5_elements,
-            out_dir / vis_templates["stage5"].format(stem=stem),
+            out_dir / vis_templates["stage5"].format(stem=stem, run_id=run_id),
         )
 
     # --- S6: Spatial UI graph (anchors, parent sections, nearest neighbors) ---
@@ -288,15 +351,15 @@ def run_pipeline(
     if save_debug:
         _write_stage_debug(
             out_dir,
-            json_templates.get("stage6", "s6_{stem}_graph.json"),
+            json_templates.get("stage6"),
             stem,
             s6_graph,
+            run_id=run_id,
         )
         draw_graph(
             bgr,
             s6_graph,
-            out_dir
-            / vis_templates.get("stage6", "s6_{stem}_graph.png").format(stem=stem),
+            out_dir / vis_templates["stage6"].format(stem=stem, run_id=run_id),
         )
 
     # --- S7: Final structured JSON output ---
@@ -314,15 +377,15 @@ def run_pipeline(
     if save_debug:
         _write_stage_debug(
             out_dir,
-            json_templates.get("stage7", "s7_{stem}.json"),
+            json_templates.get("stage7"),
             stem,
             final_payload,
+            run_id=run_id,
         )
         save_final_visualization(
             bgr,
             final_payload["elements"],
-            out_dir
-            / vis_templates.get("stage7", "s7_{stem}_final.png").format(stem=stem),
+            out_dir / vis_templates["stage7"].format(stem=stem, run_id=run_id),
         )
 
     elapsed_total = round(time.perf_counter() - total_start, 4)
@@ -341,7 +404,8 @@ def run_pipeline(
     target_json = (
         Path(output_json_path)
         if output_json_path
-        else _project_path(settings["output_dir"])
+        else _project_path(debug_dir or settings["output_dir"])
+        / image_output_folder
         / settings["output_filename_template"].format(stem=stem)
     )
     target_json.parent.mkdir(parents=True, exist_ok=True)
@@ -356,26 +420,104 @@ def run_pipeline(
     return final_payload, target_json
 
 
+def run_pipeline(
+    image_path=None,
+    output_json_path=None,
+    ocr_engine=None,
+    lang=None,
+    theme_threshold=None,
+    include_containers=None,
+    save_debug=None,
+    debug_dir=None,
+    config=None,
+):
+    return _run_single_image_pipeline(
+        image_path=image_path,
+        output_json_path=output_json_path,
+        ocr_engine=ocr_engine,
+        lang=lang,
+        theme_threshold=theme_threshold,
+        include_containers=include_containers,
+        save_debug=save_debug,
+        debug_dir=debug_dir,
+        config=config,
+    )
+
+
+def run_pipeline_batch(
+    image_paths=None,
+    ocr_engine=None,
+    lang=None,
+    theme_threshold=None,
+    include_containers=None,
+    save_debug=None,
+    debug_dir=None,
+    config=None,
+):
+    config = config or _load_config()
+    if image_paths is None:
+        image_paths = _configured_image_paths(config["main"])
+    elif isinstance(image_paths, (str, Path)):
+        image_paths = [image_paths]
+    else:
+        image_paths = list(image_paths)
+    if not image_paths:
+        raise ValueError("At least one image path is required")
+
+    _initialize_s0(config, ocr_engine)
+
+    results = []
+    used_folder_names = set()
+    for image_path in image_paths:
+        image_stem = Path(image_path).stem
+        folder_name = image_stem
+        suffix = 2
+        while folder_name in used_folder_names:
+            folder_name = "{}_{}".format(image_stem, suffix)
+            suffix += 1
+        used_folder_names.add(folder_name)
+        results.append(
+            _run_single_image_pipeline(
+                image_path=image_path,
+                ocr_engine=ocr_engine,
+                lang=lang,
+                theme_threshold=theme_threshold,
+                include_containers=include_containers,
+                save_debug=save_debug,
+                debug_dir=debug_dir,
+                config=config,
+                initialize_s0=False,
+                image_output_folder=folder_name,
+            )
+        )
+    return results
+
+
 def _parse_args(config):
     settings = config["main"]
     ocr_settings = config["s2_ocr"]
     theme_settings = config["s1_theme"]
     output_settings = config["s7_output"]
+    runtime_ocr = config["runtime"]["ocr"]
     parser = argparse.ArgumentParser(
         description="Local offline UI element detector for Citrix screenshots (S0-S7)."
     )
-    parser.add_argument("image", nargs="?", default=None, help="Path to screenshot")
+    parser.add_argument(
+        "images",
+        nargs="*",
+        help="Screenshot paths (multiple images run sequentially)",
+    )
     parser.add_argument(
         "--output",
         "-o",
         default=None,
-        help="Output JSON path (default uses the configured output directory and filename template)",
+        help="Output JSON path (default uses an image-specific folder under the configured output directory)",
     )
     parser.add_argument(
         "--engine",
         "-e",
-        default=ocr_settings["engine"],
-        choices=ocr_settings["engines"],
+        default=runtime_ocr["engine"],
+        choices=runtime_ocr["engines"],
         help="OCR engine to use",
     )
     parser.add_argument(
@@ -419,21 +561,40 @@ def _parse_args(config):
         help="Do not save per-stage debug images",
     )
     parser.set_defaults(save_debug=settings["save_debug"])
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not args.images:
+        args.images = _configured_image_paths(settings)
+    if args.output and len(args.images) > 1:
+        parser.error("--output can only be used with a single image")
+    return args
 
 
 if __name__ == "__main__":
     config = _load_config()
     args = _parse_args(config)
-    payload, out_file = run_pipeline(
-        image_path=args.image,
-        output_json_path=args.output,
-        ocr_engine=args.engine,
-        lang=args.lang,
-        theme_threshold=args.theme_threshold,
-        include_containers=args.include_containers,
-        save_debug=args.save_debug,
-        config=config,
-    )
-    print("Done in {}s -> {}".format(payload["pipeline"]["elapsed_seconds"], out_file))
-    print("Elements detected: {}".format(payload["summary"]["element_count"]))
+    pipeline_options = {
+        "ocr_engine": args.engine,
+        "lang": args.lang,
+        "theme_threshold": args.theme_threshold,
+        "include_containers": args.include_containers,
+        "save_debug": args.save_debug,
+        "config": config,
+    }
+    if len(args.images) == 1:
+        results = [
+            run_pipeline(
+                image_path=args.images[0],
+                output_json_path=args.output,
+                **pipeline_options,
+            )
+        ]
+    else:
+        results = run_pipeline_batch(args.images, **pipeline_options)
+
+    for payload, out_file in results:
+        print(
+            "Done in {}s -> {}".format(
+                payload["pipeline"]["elapsed_seconds"], out_file
+            )
+        )
+        print("Elements detected: {}".format(payload["summary"]["element_count"]))

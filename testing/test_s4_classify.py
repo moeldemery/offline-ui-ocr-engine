@@ -252,6 +252,35 @@ def test_run_geometry_and_classify():
     print("✓ test_run_geometry_and_classify passed")
 
 
+def test_text_glyph_candidates_are_filtered():
+    """Candidates contained by OCR text are rejected while unrelated widgets remain."""
+    border = np.zeros((180, 240), dtype=np.uint8)
+    cv2.rectangle(border, (50, 50), (90, 90), 255, 2)
+    cv2.rectangle(border, (150, 50), (190, 90), 255, 2)
+    ocr_items = [
+        {
+            "bbox": [40, 40, 75, 75],
+            "text": "P",
+            "confidence": 0.9,
+            "source_id": 1,
+            "polygon": [],
+        }
+    ]
+
+    result = run_geometry_and_classify(
+        create_test_bgr_image(height=180, width=240),
+        border,
+        raw_ocr_items=ocr_items,
+        detected_theme="light",
+        text_height=14.0,
+    )
+
+    assert result["candidate_count"] == 1
+    assert result["text_glyphs_rejected"] == 1
+    assert result["candidates"][0]["bbox"][0] > 100
+    assert ocr_items[0]["confidence"] == 0.9
+
+
 def test_independent_bbox_storage():
     """Test that bbox and ocr_bbox are independent copies."""
     bgr_img = create_test_bgr_image()
@@ -690,6 +719,43 @@ def test_locally_sized_arrow_detection():
     has = _has_right_chevron(gray, [0, 0, 10, 8], "light", scale=1.0)
     assert has is False
     print("✓ test_locally_sized_arrow_detection passed")
+
+
+def test_ocr_chevron_detected_before_pixel_fallback():
+    """OCR chevrons classify dropdowns without requiring pixel evidence."""
+    border = np.zeros((120, 240), dtype=np.uint8)
+    cv2.rectangle(border, (20, 40), (180, 75), 255, 2)
+    ocr_items = [
+        {
+            "bbox": [150, 48, 20, 20],
+            "text": "▼",
+            "confidence": 0.9,
+            "source_id": 1,
+            "polygon": [],
+        }
+    ]
+
+    with (
+        patch(
+            "src.s4_modules.s4_classify._classify_button_vs_input",
+            return_value="text_input",
+        ),
+        patch(
+            "src.s4_modules.s4_classify._has_right_chevron",
+            return_value=False,
+        ) as pixel_chevron,
+    ):
+        result = run_geometry_and_classify(
+            np.full((120, 240, 3), 240, dtype=np.uint8),
+            border,
+            raw_ocr_items=ocr_items,
+            detected_theme="light",
+            text_height=14.0,
+        )
+
+    assert len(result["elements"]) == 1
+    assert result["elements"][0]["type"] == "dropdown"
+    pixel_chevron.assert_not_called()
 
 
 def test_unlabeled_small_square_unknown():

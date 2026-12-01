@@ -22,7 +22,7 @@ class MainPipelineOrderTests(TestCase):
                 "debug_filename_templates": {
                     "stage2": "s2_{stem}_ocr_{engine}.png",
                     "stage3": "s3_{stem}_preprocess.png",
-                    "stage4": "s4_{stem}_classified.png",
+                    "stage4_classified": "s4_{stem}_classified.png",
                     "stage5": "s5_{stem}_states.png",
                     "stage6": "s6_{stem}_graph.png",
                     "stage7": "s7_{stem}_final.png",
@@ -76,7 +76,6 @@ class MainPipelineOrderTests(TestCase):
             root = Path(temp_dir)
             image_path = root / "screen.png"
             Image.new("RGB", (100, 100), "white").save(image_path)
-            output_path = root / "result.json"
             with (
                 patch.object(main, "initialize_system"),
                 patch.object(main, "get_ocr_engine", return_value=object()),
@@ -102,20 +101,21 @@ class MainPipelineOrderTests(TestCase):
                     return_value={"elements": [], "summary": {"element_count": 0}},
                 ),
             ):
-                main.run_pipeline(
+                _, output_path = main.run_pipeline(
                     image_path=image_path,
-                    output_json_path=output_path,
                     debug_dir=root / "debug",
                     save_debug=True,
                     config=config,
                 )
+            self.assertTrue(output_path.exists())
 
         self.assertEqual(order, ["ocr", "preprocess"])
+        self.assertEqual(output_path, root / "debug" / "screen" / "screen.json")
         self.assertEqual(
             save_classified.call_args.args[2],
-            root / "debug" / "s4_screen_classified.png",
+            root / "debug" / "screen" / "s4_screen_classified.png",
         )
         self.assertEqual(
             save_states.call_args.args[2],
-            root / "debug" / "s5_screen_states.png",
+            root / "debug" / "screen" / "s5_screen_states.png",
         )

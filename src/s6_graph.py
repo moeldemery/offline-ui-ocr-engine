@@ -237,7 +237,7 @@ def draw_graph(bgr_img, graph, output_path):
 
 if __name__ == "__main__":
     image_path = Path("snapshot1.png")
-    debug_dir = Path(__file__).resolve().parent.parent / "debug"
+    debug_dir = Path(__file__).resolve().parent.parent / "debug" / image_path.stem
     output_path = debug_dir / "s6_graph.json"
     vis_path = debug_dir / "s6_graph_vis.png"
 

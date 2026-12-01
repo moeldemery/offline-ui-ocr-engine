@@ -1,4 +1,5 @@
 """S4 entry point: run stage 4 standalone for debugging with S0 initialization and S2 OCR."""
+
 from pathlib import Path
 import json
 import cv2
@@ -9,11 +10,11 @@ from src.s4_modules.s4_classify import run_geometry_and_classify
 from src.s4_modules.s4_visualize import save_classified_visualization
 from src.s0_initialization import initialize_system
 
-
 if __name__ == "__main__":
     import sys
+
     image_path = Path("snapshot1.png")
-    debug_dir = Path(__file__).resolve().parent.parent / "debug"
+    debug_dir = Path(__file__).resolve().parent.parent / "debug" / image_path.stem
     debug_dir.mkdir(parents=True, exist_ok=True)
 
     stem = image_path.stem
@@ -48,7 +49,9 @@ if __name__ == "__main__":
     runtime = initialize_system(config_copy)
     resolved_engine = runtime["engine_name"]
     if resolved_engine != ocr_engine:
-        raise SystemExit(f"Engine mismatch: requested {ocr_engine}, got {resolved_engine}")
+        raise SystemExit(
+            f"Engine mismatch: requested {ocr_engine}, got {resolved_engine}"
+        )
 
     with Image.open(image_path) as pil_img:
         bgr = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
@@ -57,23 +60,37 @@ if __name__ == "__main__":
     if border_img is None:
         raise SystemExit(f"Failed to load border image: {s3_border_path}")
 
-    s3_data = json.loads(s3_json_path.read_text(encoding="utf-8")) if s3_json_path.exists() else {}
-    s1_data = json.loads(s1_json_path.read_text(encoding="utf-8")) if s1_json_path.exists() else {}
+    s3_data = (
+        json.loads(s3_json_path.read_text(encoding="utf-8"))
+        if s3_json_path.exists()
+        else {}
+    )
+    s1_data = (
+        json.loads(s1_json_path.read_text(encoding="utf-8"))
+        if s1_json_path.exists()
+        else {}
+    )
 
     # Load S2 OCR data - required, not optional
     if not s2_json_path.exists():
-        raise SystemExit(f"S2 OCR data not found for engine '{ocr_engine}': {s2_json_path}. Run S2 standalone first.")
+        raise SystemExit(
+            f"S2 OCR data not found for engine '{ocr_engine}': {s2_json_path}. Run S2 standalone first."
+        )
     s2_data = json.loads(s2_json_path.read_text(encoding="utf-8"))
 
     # Validate engine matches
     s2_engine = s2_data.get("engine")
     if s2_engine != ocr_engine:
-        raise SystemExit(f"Engine mismatch in S2 data: expected {ocr_engine}, got {s2_engine}")
+        raise SystemExit(
+            f"Engine mismatch in S2 data: expected {ocr_engine}, got {s2_engine}"
+        )
 
     # Validate dimensions
     img_h, img_w = bgr.shape[:2]
     if s2_data.get("image_width") != img_w or s2_data.get("image_height") != img_h:
-        raise SystemExit(f"Screenshot dimension mismatch: screenshot {img_w}x{img_h}, S2 data {s2_data.get('image_width')}x{s2_data.get('image_height')}")
+        raise SystemExit(
+            f"Screenshot dimension mismatch: screenshot {img_w}x{img_h}, S2 data {s2_data.get('image_width')}x{s2_data.get('image_height')}"
+        )
 
     # Extract required OCR data
     raw_items = s2_data.get("raw_items", [])
@@ -95,6 +112,9 @@ if __name__ == "__main__":
         phrase_items=phrase_items,
         detected_theme=s1_data.get("detected_theme", "light"),
         text_height=float(text_height or 14.0),
+        visual_text_height=visual_text_height,
+        calibration_reliable=calibration_reliable,
+        geometry_config=config.get("s4_geometry", {}),
     )
 
     # Add OCR diagnostics to S4 result
@@ -105,18 +125,30 @@ if __name__ == "__main__":
     s4_res["text_height"] = text_height
     s4_res["visual_text_height"] = visual_text_height
     s4_res["ocr_calibration_samples"] = ocr_calibration_samples
-    s4_res["calibration_reliable"] = calibration_reliable
+    s4_res["s2_calibration_reliable"] = calibration_reliable
 
     # Candidates debug view
     cand_vis = bgr.copy()
     for c in s4_res.get("candidates", []):
         cx, cy, cw, ch = [int(v) for v in c["bbox"]]
         cv2.rectangle(cand_vis, (cx, cy), (cx + cw, cy + ch), (0, 255, 255), 1)
-        cv2.putText(cand_vis, c.get("type", "cand"), (cx, max(12, cy - 3)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 255, 255), 1, cv2.LINE_AA)
+        cv2.putText(
+            cand_vis,
+            c.get("type", "cand"),
+            (cx, max(12, cy - 3)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.38,
+            (0, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
     cv2.imwrite(str(candidates_vis_path), cand_vis)
 
     save_classified_visualization(bgr, s4_res["elements"], classified_vis_path)
-    output_path.write_text(json.dumps(s4_res, ensure_ascii=False, indent=2), encoding="utf-8")
+    output_path.write_text(
+        json.dumps(s4_res, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     print(f"Saved JSON to {output_path}")
-    print(f"OCR engine: {ocr_engine}, observations: {len(raw_items)}, phrases: {len(phrase_items)}, labels: {len(initial_labels)}")
+    print(
+        f"OCR engine: {ocr_engine}, observations: {len(raw_items)}, phrases: {len(phrase_items)}, labels: {len(initial_labels)}"
+    )

@@ -1,4 +1,5 @@
 """S4 visualization: overlay boxes and captions on the original image."""
+
 from pathlib import Path
 import cv2
 
@@ -25,8 +26,16 @@ def save_classified_visualization(bgr_img, elements, output_path):
             caption = "{} [{}]".format(elem_type, str(el["text"])[:20])
 
         text_y = max(12, y - 4) if y >= 16 else min(vis.shape[0] - 4, y + h + 12)
-        cv2.putText(vis, caption, (x, text_y),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
+        cv2.putText(
+            vis,
+            caption,
+            (x, text_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
 
     cv2.imwrite(str(output_path), vis)
     return Path(output_path)

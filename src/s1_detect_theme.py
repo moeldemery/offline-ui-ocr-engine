@@ -142,7 +142,7 @@ if __name__ == "__main__":
 
     project_dir = Path(__file__).resolve().parent.parent
     image_path = project_dir / "snapshot1.png"
-    debug_dir = project_dir / "debug"
+    debug_dir = project_dir / "debug" / image_path.stem
     debug_dir.mkdir(parents=True, exist_ok=True)
     output_path = debug_dir / f"s1_{image_path.stem}.json"
 
