@@ -18,17 +18,59 @@ if __name__ == "__main__":
     debug_dir.mkdir(parents=True, exist_ok=True)
 
     stem = image_path.stem
-    s3_border_path = debug_dir / f"s3_{stem}_borders.png"
-    s3_json_path = debug_dir / f"s3_{stem}.json"
-    s1_json_path = debug_dir / f"s1_{stem}.json"
 
-    # Engine selection: "rapidocr" or "tesseract"
-    ocr_engine = "tesseract"
-    s2_json_path = debug_dir / f"s2_ocr_{ocr_engine}_{stem}.json"
+    # Find latest debug files (with timestamps)
+    import glob
+    s3_border_files = sorted(glob.glob(str(debug_dir / f"s3_{stem}_borders*.png")))
+    s3_json_files = sorted(glob.glob(str(debug_dir / f"s3_{stem}*.json")))
+    s1_json_files = sorted(glob.glob(str(debug_dir / f"s1_{stem}*.json")))
+    # Prefer rapidocr, fallback to tesseract
+    s2_rapidocr_files = sorted(glob.glob(str(debug_dir / f"s2_ocr_rapidocr_{stem}*.json")))
+    s2_tesseract_files = sorted(glob.glob(str(debug_dir / f"s2_ocr_tesseract_{stem}*.json")))
+    # Also check for generic s2 files (may not have engine prefix)
+    s2_generic_files = sorted(glob.glob(str(debug_dir / f"s2_{stem}*.json")))
 
-    output_path = debug_dir / f"s4_{stem}.json"
-    candidates_vis_path = debug_dir / f"s4_{stem}_candidates.png"
-    classified_vis_path = debug_dir / f"s4_{stem}_classified.png"
+    if not s3_border_files:
+        raise SystemExit(f"S3 border image not found in {debug_dir}")
+    if not s3_json_files:
+        raise SystemExit(f"S3 JSON not found in {debug_dir}")
+    if not s1_json_files:
+        raise SystemExit(f"S1 JSON not found in {debug_dir}")
+
+    s3_border_path = Path(s3_border_files[-1])
+    s3_json_path = Path(s3_json_files[-1])
+    s1_json_path = Path(s1_json_files[-1])
+
+    # Determine OCR engine from available files
+    if s2_rapidocr_files:
+        ocr_engine = "rapidocr"
+        s2_json_path = Path(s2_rapidocr_files[-1])
+    elif s2_tesseract_files:
+        ocr_engine = "tesseract"
+        s2_json_path = Path(s2_tesseract_files[-1])
+    elif s2_generic_files:
+        # Try to determine engine from file content
+        import json
+        with open(s2_generic_files[-1], 'r') as f:
+            s2_data = json.load(f)
+        ocr_engine = s2_data.get("engine", "rapidocr")
+        s2_json_path = Path(s2_generic_files[-1])
+    else:
+        raise SystemExit(f"S2 OCR data not found for rapidocr or tesseract in {debug_dir}")
+
+    # Output paths with timestamp matching input files
+    timestamp = s3_border_path.stem.split('_')[-3:]  # Get timestamp parts
+    timestamp_str = '_'.join(timestamp) if len(timestamp) >= 3 else ""
+    if timestamp_str:
+        output_path = debug_dir / f"s4_{stem}_{timestamp_str}.json"
+        candidates_vis_path = debug_dir / f"s4_{stem}_candidates_{timestamp_str}.png"
+        classified_vis_path = debug_dir / f"s4_{stem}_classified_{timestamp_str}.png"
+        table_vis_path = debug_dir / f"s4_{stem}_tables_{timestamp_str}.png"
+    else:
+        output_path = debug_dir / f"s4_{stem}.json"
+        candidates_vis_path = debug_dir / f"s4_{stem}_candidates.png"
+        classified_vis_path = debug_dir / f"s4_{stem}_classified.png"
+        table_vis_path = debug_dir / f"s4_{stem}_tables.png"
 
     if not image_path.exists():
         raise SystemExit(f"Image not found: {image_path}")
@@ -145,6 +187,44 @@ if __name__ == "__main__":
     cv2.imwrite(str(candidates_vis_path), cand_vis)
 
     save_classified_visualization(bgr, s4_res["elements"], classified_vis_path)
+
+    # Table-specific debug visualization
+    table_vis = bgr.copy()
+    tables = [el for el in s4_res["elements"] if el.get("type") == "table"]
+    for table in tables:
+        bbox = table.get("bbox")
+        if not bbox or len(bbox) != 4:
+            continue
+        x, y, w, h = [int(v) for v in bbox]
+        # Draw table outer border
+        cv2.rectangle(table_vis, (x, y), (x + w, y + h), (0, 128, 255), 3)
+        # Draw table evidence info
+        evidence = table.get("classification_evidence", {})
+        table_info = evidence.get("table", {})
+        row_ys = table_info.get("row_ys_est", [])
+        col_xs = table_info.get("col_xs_est", [])
+        phrase_count = table_info.get("phrase_count", 0)
+        label = f"Table: {len(row_ys)} rows x {len(col_xs)} cols, {phrase_count} phrases"
+        cv2.putText(
+            table_vis,
+            label,
+            (x, max(12, y - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (0, 128, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        # Draw row lines
+        for ry in row_ys:
+            ry_int = int(ry)
+            cv2.line(table_vis, (x, ry_int), (x + w, ry_int), (0, 128, 255), 1)
+        # Draw column lines
+        for cx in col_xs:
+            cx_int = int(cx)
+            cv2.line(table_vis, (cx_int, y), (cx_int, y + h), (0, 128, 255), 1)
+    cv2.imwrite(str(table_vis_path), table_vis)
+
     output_path.write_text(
         json.dumps(s4_res, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -152,3 +232,4 @@ if __name__ == "__main__":
     print(
         f"OCR engine: {ocr_engine}, observations: {len(raw_items)}, phrases: {len(phrase_items)}, labels: {len(initial_labels)}"
     )
+    print(f"Tables detected: {len(tables)}")

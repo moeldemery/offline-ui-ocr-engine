@@ -318,6 +318,7 @@ def detect_geometry_candidates(
         masks.append(("combined", cv2.bitwise_or(border_img, lines)))
         if diagnostics is not None:
             diagnostics["local_edge_threshold"] = floor
+            diagnostics["local_lines"] = lines
     # Small closing bridges short breaks in outlines but retains independent raw proposals.
     gap = max(1, round(H * cfg["close_gap_h"]))
     gap = 2 * (gap // 2) + 1

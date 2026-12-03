@@ -277,6 +277,8 @@ def _run_single_image_pipeline(
         )
 
     # --- S4: Geometry detection and element classification ---
+    # Convert to grayscale for local edge detection (used for table grid lines)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     s4_result = run_geometry_and_classify(
         bgr,
         border_img,
@@ -288,13 +290,24 @@ def _run_single_image_pipeline(
         geometry_config=geometry_settings,
         visual_text_height=s2_ocr_result.get("visual_text_height"),
         calibration_reliable=s2_ocr_result.get("calibration_reliable"),
+        screenshot_img=gray,
     )
     if save_debug:
+        # Make a copy without non-serializable data (numpy arrays)
+        def clean_for_json(obj):
+            if isinstance(obj, dict):
+                return {k: clean_for_json(v) for k, v in obj.items() if not isinstance(v, np.ndarray)}
+            elif isinstance(obj, list):
+                return [clean_for_json(item) for item in obj]
+            else:
+                return obj
+
+        s4_json = clean_for_json(s4_result)
         _write_stage_debug(
             out_dir,
             json_templates.get("stage4"),
             stem,
-            s4_result,
+            s4_json,
             run_id=run_id,
         )
 
@@ -309,6 +322,46 @@ def _run_single_image_pipeline(
             s4_elements,
             out_dir
             / vis_templates["stage4_classified"].format(stem=stem, run_id=run_id),
+        )
+
+    if save_debug and "stage4_tables" in vis_templates:
+        # Table-specific debug visualization
+        table_vis = bgr.copy()
+        tables = [el for el in s4_elements if el.get("type") == "table"]
+        for table in tables:
+            bbox = table.get("bbox")
+            if not bbox or len(bbox) != 4:
+                continue
+            x, y, w, h = [int(v) for v in bbox]
+            cv2.rectangle(table_vis, (x, y), (x + w, y + h), (0, 128, 255), 3)
+            evidence = table.get("classification_evidence", {})
+            table_info = evidence.get("table", {})
+            row_ys = table_info.get("row_ys_est", [])
+            col_xs = table_info.get("col_xs_est", [])
+            phrase_count = table_info.get("phrase_count", 0)
+            label = f"Table: {len(row_ys)} rows x {len(col_xs)} cols, {phrase_count} phrases"
+            cv2.putText(
+                table_vis,
+                label,
+                (x, max(12, y - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (0, 128, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            for ry in row_ys:
+                ry_int = int(ry)
+                cv2.line(table_vis, (x, ry_int), (x + w, ry_int), (0, 128, 255), 1)
+            for cx in col_xs:
+                cx_int = int(cx)
+                cv2.line(table_vis, (cx_int, y), (cx_int, y + h), (0, 128, 255), 1)
+        cv2.imwrite(
+            str(
+                out_dir
+                / vis_templates["stage4_tables"].format(stem=stem, run_id=run_id)
+            ),
+            table_vis,
         )
 
     # --- S5: State inference (checked, filled, selected, active tab) ---

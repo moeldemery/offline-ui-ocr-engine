@@ -43,6 +43,8 @@ PALETTE = {
     "panel": (140, 140, 140),
     "label": (0, 255, 128),
     "unknown_control": (200, 200, 200),
+    "table": (0, 128, 255),
+    "table_cell": (100, 200, 255),
 }
 
 

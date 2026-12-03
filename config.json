@@ -21,6 +21,7 @@
       "stage3_text_mask": "s3_{stem}_text_mask_{run_id}.png",
       "stage4_candidates": "s4_{stem}_candidates_{run_id}.png",
       "stage4_classified": "s4_{stem}_classified_{run_id}.png",
+      "stage4_tables": "s4_{stem}_tables_{run_id}.png",
       "stage5": "s5_{stem}_states_{run_id}.png",
       "stage6": "s6_{stem}_graph_{run_id}.png",
       "stage7": "s7_{stem}_final_{run_id}.png"
@@ -84,7 +85,9 @@
   "s4_geometry": {
     "max_angle_deg": 3.0,
     "min_rectangularity": 0.8,
-    "max_stroke_cv": 0.75
+    "max_stroke_cv": 0.75,
+    "line_length_h": 0.45,
+    "table_intersection_tol_h": 0.25
   },
   "s5_state": {
     "toggle_ink_threshold": 0.14

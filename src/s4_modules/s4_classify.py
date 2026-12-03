@@ -14,6 +14,7 @@ from .s4_geometry import (
     union_bbox,
 )
 from .s4_ocr_association import normalize, assign_ocr, group, associate, confidence, cy
+from .s4_tables import detect_tables
 
 DATE_HINT = re.compile(r"\b(date|datum|geburtsdatum|dob|birthday)\b", re.I)
 DATE_PATTERN = re.compile(r"(\d{1,4})[./-](\d{1,2})[./-](\d{1,4})")
@@ -219,6 +220,7 @@ def run_geometry_and_classify(
     visual_text_height=None,
     calibration_reliable=None,
     geometry_calibration=None,
+    screenshot_img=None,
 ):
     gray = gray_image(bgr_or_gray_img)
     ih, iw = gray.shape
@@ -254,14 +256,32 @@ def run_geometry_and_classify(
         "invalid_or_duplicate_ocr": rejected,
         "ocr_source": ocr_source,
     }
+    # Pass screenshot image (gray) for local edge detection to get local_lines
     candidates = detect_geometry_candidates(
         border_img,
-        gray,
+        screenshot_img=gray,
         text_height=H,
         geometry_config={**cfg, "geometry_calibration": 1.0},
         ocr_items=items,
         diagnostics=diag,
     )
+
+    # Extract horizontal and vertical line masks from local_lines (from local gradient + morphology)
+    # which gives cleaner structural lines than border_img
+    local_lines = diag.get("local_lines")
+    if local_lines is not None and np.count_nonzero(local_lines) > 0:
+        L = max(3, round(H * cfg.get("line_length_h", 0.45)))
+        h_lines = cv2.morphologyEx(local_lines, cv2.MORPH_OPEN, np.ones((1, L), np.uint8))
+        v_lines = cv2.morphologyEx(local_lines, cv2.MORPH_OPEN, np.ones((L, 1), np.uint8))
+        h_mask = h_lines
+        v_mask = v_lines
+    else:
+        # Fallback to border_img
+        L = max(3, round(H * cfg.get("line_length_h", 0.45)))
+        h_lines = cv2.morphologyEx(border_img, cv2.MORPH_OPEN, np.ones((1, L), np.uint8))
+        v_lines = cv2.morphologyEx(border_img, cv2.MORPH_OPEN, np.ones((L, 1), np.uint8))
+        h_mask = h_lines
+        v_mask = v_lines
     # Suppress internal glyph/symbol fragments (arrow, checkmark, radio dot).
     # Preserve real small controls inside panels; only use one-row outer boxes.
     candidates = [
@@ -331,6 +351,7 @@ def run_geometry_and_classify(
         c["is_toggle_size"] = (
             0.72 <= w / h <= 1.38 and max(w, h) <= cfg["max_small_h"] * H
         )
+
     owned, rem, ambiguous = assign_ocr(items, leaves, H, cfg)
     # Keep ambiguous OCR visible, but do not feed it into label matching or field values.
     amb_ids = {a["observation_id"] for a in ambiguous}
@@ -338,9 +359,13 @@ def run_geometry_and_classify(
     clean = [t for t in rem if t["observation_id"] not in amb_ids]
     unresolved = [t for t in rem if t["observation_id"] in amb_ids]
     phrases = group(clean, H, cfg, [c["bbox"] for c in leaves])
+
+    # Also group ALL items for table detection (tables need phrases inside container, not just unassigned)
+    all_phrases = group(items, H, cfg, [c["bbox"] for c in leaves])
+
+    # Reserve titles before table detection (L0 filter needs titles)
     used = set()
     titles = {}
-    # Reserve actual boundary-crossing titles before associating field labels.
     for c in sorted(containers, key=lambda c: c["area"]):
         x, y, w, h = c["bbox"]
         opts = []
@@ -359,6 +384,14 @@ def run_geometry_and_classify(
             _, i = min(opts)
             titles[c["candidate_id"]] = phrases[i]
             used.add(i)
+
+    # Detect tables using all phrases (after phrases and titles are computed)
+    # Pass h_mask, v_mask for L1 grid detection, and titles for L0 filter
+    tables = detect_tables(candidates, all_phrases, H, cfg, gray,
+                          h_mask=h_mask, v_mask=v_mask, ocr_items=items, titles=titles)
+    table_candidate_ids = set()
+    for t in tables:
+        table_candidate_ids.update(t["candidate_ids"])
     available = [p for i, p in enumerate(phrases) if i not in used]
     index_map = [i for i in range(len(phrases)) if i not in used]
     tabs = _tabs(leaves, containers, owned, gray, H, cfg)
@@ -435,7 +468,11 @@ def run_geometry_and_classify(
         else:
             centered = left_aligned = False
         e.update(centered_text=centered, left_aligned_text=left_aligned)
-        if k in tabs:
+        # Table detection - check before other classifications
+        if k in table_candidate_ids:
+            kind = "table"
+            anchor = None
+        elif k in tabs:
             kind = "tab"
             anchor = None
         elif text.strip() in SYMBOLS and centered and not chevron:
@@ -500,7 +537,62 @@ def run_geometry_and_classify(
         else:
             anchor = None
         emit(kind, c, text, anchor["text"] if anchor else None, obs, anchor, e)
+    # Emit table elements (with L1 grid reclassification)
+    for table in tables:
+        # Find the candidate that matches this table
+        table_cand = next((c for c in candidates if c["candidate_id"] in table["candidate_ids"]), None)
+        if not table_cand:
+            continue
+
+        # L1 Reclassification: if grid detection failed and was L0-only, reclassify as panel
+        grid = table.get("grid")
+        was_l0_only = table.get("was_l0_only", True)
+        if was_l0_only and grid is None:
+            # Reclassify as panel
+            t = titles.get(table_cand["candidate_id"])
+            emit(
+                "group_box" if t else "panel",
+                table_cand,
+                t["text"] if t else "",
+                t["text"] if t else None,
+                t["observations"] if t else [],
+                None,
+                {"ambiguity": None, "geometry_quality": table_cand["quality"],
+                 "table_grid_failed": True, "was_l0_only": True},
+            )
+            continue
+
+        # Collect observations from phrases
+        table_obs = []
+        for p in table["phrases"]:
+            table_obs.extend(p["observations"])
+
+        evidence = {
+            "ambiguity": None,
+            "geometry_quality": table_cand["quality"],
+            "table": {
+                "row_ys_est": table["row_ys_est"],
+                "col_xs_est": table["col_xs_est"],
+                "phrase_count": len(table["phrases"]),
+            }
+        }
+        if grid is not None:
+            evidence["table"]["grid"] = {"rows": len(grid[0]), "cols": len(grid[1])}
+
+        emit(
+            "table",
+            table_cand,
+            "",
+            None,
+            table_obs,
+            None,
+            evidence,
+        )
+
     for c in containers:
+        # Skip containers that are tables
+        if c["candidate_id"] in table_candidate_ids:
+            continue
         t = titles.get(c["candidate_id"])
         emit(
             "group_box" if t else "panel",
