@@ -13,7 +13,7 @@ from .s4_tables_L1 import refine_tables_with_grid, detect_table_grid
 
 
 def detect_tables(candidates, phrases, H, cfg, h_mask=None, v_mask=None,
-                  ocr_items=None, titles=None):
+                  ocr_items=None):
     """Run L0 then optionally L1.
 
     Signature change: `gray` parameter removed (was unused).
@@ -22,7 +22,7 @@ def detect_tables(candidates, phrases, H, cfg, h_mask=None, v_mask=None,
     Returns table dicts; those with was_l0_only=True and empty row_ys_est
     will be reclassified as panel/group_box by the classification stage.
     """
-    tables = detect_tables_L0(candidates, phrases, H, cfg, titles=titles)
+    tables = detect_tables_L0(candidates, phrases, H)
     if h_mask is not None and v_mask is not None and ocr_items is not None:
         tables = refine_tables_with_grid(tables, h_mask, v_mask, ocr_items, H, cfg)
     return tables

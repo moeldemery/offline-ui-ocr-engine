@@ -376,10 +376,9 @@ def run_geometry_and_classify(
             titles[c["candidate_id"]] = phrases[i]
             used.add(i)
 
-    # Detect tables using all phrases (after phrases and titles are computed)
-    # Pass h_mask, v_mask for L1 grid detection, and titles for L0 filter
+    # Detect tables using all phrases and confirm candidates against the grid.
     tables = detect_tables(candidates, all_phrases, H, cfg,
-                          h_mask=h_mask, v_mask=v_mask, ocr_items=items, titles=titles)
+                          h_mask=h_mask, v_mask=v_mask, ocr_items=items)
 
     # L2: Table semantics enrichment (opt-in, disabled by default)
     if cfg.get("l2_enabled", False):
@@ -440,6 +439,8 @@ def run_geometry_and_classify(
 
     for c in leaves:
         k = c["candidate_id"]
+        if k in table_candidate_ids:
+            continue
         b = c["bbox"]
         x, y, w, h = b
         obs = owned[k]
@@ -468,11 +469,7 @@ def run_geometry_and_classify(
         else:
             centered = left_aligned = False
         e.update(centered_text=centered, left_aligned_text=left_aligned)
-        # Table detection - check before other classifications
-        if k in table_candidate_ids:
-            kind = "table"
-            anchor = None
-        elif k in tabs:
+        if k in tabs:
             kind = "tab"
             anchor = None
         elif text.strip() in SYMBOLS and centered and not chevron:

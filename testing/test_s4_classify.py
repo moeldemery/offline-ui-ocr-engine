@@ -829,23 +829,34 @@ def test_multiple_dpi_settings():
 # L1 Table Grid Detection Tests
 # ===========================================================================
 
-def create_table_masks(height, width, rows, cols, line_thickness=2):
+def create_table_masks(height, width, rows, cols, table_bbox, line_thickness=2):
     """Create horizontal and vertical line masks for a table grid."""
     h_mask = np.zeros((height, width), dtype=np.uint8)
     v_mask = np.zeros((height, width), dtype=np.uint8)
 
-    row_h = height // (rows + 1)
-    col_w = width // (cols + 1)
+    x, y, table_width, table_height = table_bbox
 
     # Draw horizontal lines
     for i in range(rows + 1):
-        y = i * row_h
-        cv2.line(h_mask, (0, y), (width, y), 255, line_thickness)
+        row_y = y + round(i * table_height / rows)
+        cv2.line(
+            h_mask,
+            (x, row_y),
+            (x + table_width, row_y),
+            255,
+            line_thickness,
+        )
 
     # Draw vertical lines
     for i in range(cols + 1):
-        x = i * col_w
-        cv2.line(v_mask, (x, 0), (x, height), 255, line_thickness)
+        col_x = x + round(i * table_width / cols)
+        cv2.line(
+            v_mask,
+            (col_x, y),
+            (col_x, y + table_height),
+            255,
+            line_thickness,
+        )
 
     return h_mask, v_mask
 
@@ -864,7 +875,7 @@ def test_detect_table_grid_basic():
 
     # Create a 200x300 table region with 3 rows, 4 cols
     table_bbox = [50, 50, 200, 150]  # x, y, w, h
-    h_mask, v_mask = create_table_masks(300, 400, 3, 4)
+    h_mask, v_mask = create_table_masks(300, 400, 3, 4, table_bbox)
 
     # OCR items inside the table (simulating cell text)
     ocr_items = [
@@ -910,7 +921,7 @@ def test_detect_table_grid_with_zebra_stripes():
     }
 
     table_bbox = [50, 50, 200, 150]
-    h_mask, v_mask = create_table_masks(300, 400, 3, 4)
+    h_mask, v_mask = create_table_masks(300, 400, 3, 4, table_bbox)
 
     # Add zebra stripes (thin horizontal bands) - should NOT be detected as lines
     # because they're thicker than table_line_thickness_h * H = 1.12px
@@ -988,7 +999,7 @@ def test_detect_tables_integration():
         "row_offset_h": 0.42,
     }
 
-    # Create a table-like candidate with title
+    # Create a table-like candidate without relying on title OCR.
     from src.s4_modules.s4_geometry import detect_geometry_candidates
 
     # Build edge map with a bordered table region
@@ -1026,11 +1037,9 @@ def test_detect_tables_integration():
         {"bbox": [160, 95, 30, 16], "text": "Here", "confidence": 0.9, "source_id": 6, "polygon": [], "observations": []},
     ]
 
-    # Title for the table (required by L0)
-    titles = {1: phrases[0]}
-
     # Create masks for L1
-    h_mask, v_mask = create_table_masks(300, 400, 3, 4)
+    table_bbox = [50, 50, 200, 150]
+    h_mask, v_mask = create_table_masks(300, 400, 3, 4, table_bbox)
 
     # OCR items for text blanking
     ocr_items = [
@@ -1042,8 +1051,15 @@ def test_detect_tables_integration():
 
     gray = np.full((300, 400), 240, dtype=np.uint8)
 
-    tables = detect_tables([table_cand], phrases, H, cfg,
-                          h_mask=h_mask, v_mask=v_mask, ocr_items=ocr_items, titles=titles)
+    tables = detect_tables(
+        [table_cand],
+        phrases,
+        H,
+        cfg,
+        h_mask=h_mask,
+        v_mask=v_mask,
+        ocr_items=ocr_items,
+    )
 
     assert len(tables) == 1, f"Expected 1 table, got {len(tables)}"
     table = tables[0]
@@ -1058,6 +1074,70 @@ def test_detect_tables_integration():
     assert len(col_xs) >= 5, f"Expected at least 5 col lines, got {len(col_xs)}"
 
     print("✓ test_detect_tables_integration passed")
+
+
+def test_confirmed_table_is_emitted_once_without_title():
+    H = 14.0
+    table_bbox = [50, 50, 200, 150]
+    h_mask, v_mask = create_table_masks(300, 400, 3, 4, table_bbox)
+    border = cv2.bitwise_or(h_mask, v_mask)
+    gray = np.full((300, 400), 240, dtype=np.uint8)
+    candidate = next(
+        c
+        for c in detect_geometry_candidates(border, text_height=H)
+        if abs(c["bbox"][0] - 50) < 10
+        and abs(c["bbox"][1] - 50) < 10
+        and c["bbox"][2] > 150
+        and c["bbox"][3] > 100
+    )
+    candidate["candidate_id"] = 1
+    items = [
+        {
+            "bbox": [x, y, 30, 16],
+            "text": text,
+            "confidence": 0.9,
+            "source_id": i,
+            "polygon": [],
+        }
+        for i, (x, y, text) in enumerate(
+            [
+                (60, 60, "A"),
+                (110, 60, "B"),
+                (160, 60, "C"),
+                (60, 110, "D"),
+                (110, 110, "E"),
+                (160, 110, "F"),
+            ],
+            start=1,
+        )
+    ]
+
+    def detect_single_candidate(*args, diagnostics=None, **kwargs):
+        diagnostics.update(local_lines=border, text_glyphs_rejected=0)
+        return [candidate]
+
+    with patch(
+        "src.s4_modules.s4_classify.detect_geometry_candidates",
+        side_effect=detect_single_candidate,
+    ):
+        result = run_geometry_and_classify(
+            gray,
+            border,
+            raw_ocr_items=items,
+            text_height=H,
+            screenshot_img=gray,
+        )
+
+    table_elements = [e for e in result["elements"] if e["type"] == "table"]
+    assert len(table_elements) == 1
+    assert table_elements[0]["candidate_id"] == candidate["candidate_id"]
+    assert (
+        sum(
+            e.get("candidate_id") == candidate["candidate_id"]
+            for e in result["elements"]
+        )
+        == 1
+    )
 
 
 def test_no_table_no_suppression():

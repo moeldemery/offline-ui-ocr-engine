@@ -88,7 +88,10 @@ def _extract_segments(mask, axis, H, cfg):
         mask, connectivity=8
     )
     min_len = int(cfg.get("table_min_cell_w_h", 2.0) * H)
-    max_thickness = max(1, int(cfg.get("table_line_thickness_h", 0.08) * H))
+    # Rasterized 1-2 px strokes commonly occupy 2-3 pixels after drawing.
+    max_thickness = max(
+        3, int(np.ceil(cfg.get("table_line_thickness_h", 0.08) * H))
+    )
     segments = []
     for i in range(1, num_labels):
         x_min, y_min, w, h, _ = stats[i]
@@ -187,15 +190,15 @@ def detect_table_grid(table_bbox, h_mask, v_mask, ocr_items, H, cfg):
     row_ys = [y0 + pos for pos, start, end in h_clusters if (end - start) >= 0.8 * w]
     col_xs = [x0 + pos for pos, start, end in v_clusters if (end - start) >= 0.8 * h]
 
-    min_rows = cfg.get("table_min_rows", 2)
-    min_cols = cfg.get("table_min_cols", 2)
-    if len(row_ys) < min_rows + 1 or len(col_xs) < min_cols + 1:
-        return None
-
     tol = int(cfg.get("table_intersection_tol_h", 0.25) * H)
     row_ys = sorted(set(_merge_adjacent_positions(row_ys, tol)))
     col_xs = sorted(set(_merge_adjacent_positions(col_xs, tol)))
     row_ys, col_xs = _clamp_grid_to_region(row_ys, col_xs, (x, y, w, h), H, cfg)
+
+    min_rows = cfg.get("table_min_rows", 2)
+    min_cols = cfg.get("table_min_cols", 2)
+    if len(row_ys) < min_rows + 1 or len(col_xs) < min_cols + 1:
+        return None
 
     return row_ys, col_xs
 
