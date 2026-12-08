@@ -30,6 +30,16 @@ DEFAULTS = {
     "chevron_min_contrast": 12.0,
     "geometry_calibration": 1.0,
     "max_angle_deg": 5.0,
+    "max_stroke_cv": 0.80,
+    # L1 Table grid detection
+    "table_min_cell_w_h": 2.0,
+    "table_max_cell_h_h": 3.0,
+    "table_line_thickness_h": 0.08,
+    "table_intersection_tol_h": 0.25,
+    "table_region_margin_h": 0.15,
+    "table_min_rows": 2,
+    "table_min_cols": 2,
+    "table_suppress_max_h_h": 1.5,
 }
 PALETTE = {
     "text_input": (255, 140, 0),

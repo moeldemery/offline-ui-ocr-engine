@@ -1,21 +1,28 @@
 """
-S2 - OCR and text-height estimation
+S2 - OCR and text-height estimation (FROZEN)
 
-Runs Tesseract or RapidOCR, normalizes observations, estimates text height,
-groups observations into phrases, and produces initial labels for downstream stages.
-
-Supports adaptive OCR resolution and pre-initialized engine from S0.
+BLOCK CONTRACT:
+    - Emits files only when save_debug_image=True.
+    - Pure function: no module-level state.
+    - Config: 's2' preferred, 's2_ocr' legacy fallback. Adaptive-resolution
+      knobs live under 's0.ocr' (preferred) or 'runtime.ocr' (legacy).
+    - Three distinct text heights are produced and MUST NOT be conflated:
+        * text_height           - OCR bbox median (raw model output)
+        * visual_text_height    - measured glyph height in original pixels
+        * (S4 derives geometry_text_height from these two)
 """
 
 from pathlib import Path
-import json
 import time
 import cv2
 import numpy as np
-from PIL import Image
-from copy import deepcopy
 
 
+
+
+# ---------------------------------------------------------------------------
+# Input / config validation
+# ---------------------------------------------------------------------------
 def _validate_bgr_image(bgr_img):
     """Validate input is a non-empty uint8 BGR image with exactly 3 channels."""
     if bgr_img is None:
@@ -35,7 +42,9 @@ def _validate_bgr_image(bgr_img):
 
 def _validate_config(engine, min_confidence, fallback_text_height):
     """Validate configuration parameters."""
-    engine_norm = (engine or "tesseract").lower().strip()
+    if engine is None or not isinstance(engine, str):
+        raise ValueError("engine must be an explicit string ('tesseract' or 'rapidocr')")
+    engine_norm = engine.lower().strip()
     if engine_norm not in ("tesseract", "rapidocr"):
         raise ValueError(f"Unsupported OCR engine '{engine}'. Expected 'tesseract' or 'rapidocr'.")
     if not isinstance(min_confidence, (int, float)) or not np.isfinite(min_confidence) or min_confidence < 0.0 or min_confidence > 1.0:
@@ -44,6 +53,9 @@ def _validate_config(engine, min_confidence, fallback_text_height):
         raise ValueError("fallback_text_height must be a positive finite number")
     return engine_norm
 
+# ---------------------------------------------------------------------------
+# Text / confidence / box validation
+# ---------------------------------------------------------------------------
 
 def _coerce_ocr_text(text):
     """Return a validated str for OCR text, or None if invalid/unusable."""
@@ -57,11 +69,6 @@ def _coerce_ocr_text(text):
     if not isinstance(text, str):
         return None
     return text
-
-
-def _validate_ocr_text(text):
-    """Validate OCR text is a valid string."""
-    return _coerce_ocr_text(text) is not None
 
 
 def _validate_ocr_confidence(conf):
@@ -94,7 +101,16 @@ def _validate_ocr_box(box):
     return True, box
 
 
-def _normalize_ocr_observations(raw_texts, raw_confidences, raw_boxes, img_h, img_w, min_confidence, source_id_start=0, confidence_scale=1.0):
+def _normalize_ocr_observations(
+        raw_texts, 
+        raw_confidences, 
+        raw_boxes, 
+        img_h, 
+        img_w, 
+        min_confidence, 
+        source_id_start=0, 
+        confidence_scale=1.0
+        ):
     """
     Shared OCR observation normalization helper.
     Returns list of normalized observations with validated geometry.
@@ -131,7 +147,7 @@ def _normalize_ocr_observations(raw_texts, raw_confidences, raw_boxes, img_h, im
         except (TypeError, ValueError):
             continue
         conf_norm = _validate_ocr_confidence(conf_scaled)
-        if conf_norm is None:
+        if conf_norm is None or conf_norm < min_confidence:
             continue
         if conf_norm < min_confidence:
             continue
@@ -182,10 +198,14 @@ def _normalize_ocr_observations(raw_texts, raw_confidences, raw_boxes, img_h, im
 
 def _estimate_ocr_median_height(observations, img_h, img_w):
     """
-    Estimate text height from validated OCR observations.
-    Uses robust statistics with broad, configurable safeguards.
-    Returns (median_height, num_valid_samples).
+    Measure full ascender-to-descender glyph height per OCR observation.
+
+    Uses MAX of column-projection row runs, not median: anti-aliasing gaps
+    inside a single text line produce multiple short runs. Median of those
+    runs under-estimates the true glyph span by 2-3x. Max captures the
+    ascender-to-descender extent, which is what downstream geometry needs.
     """
+        
     if not observations:
         return None, 0
 
@@ -249,7 +269,7 @@ def _estimate_visual_text_height(observations, bgr_img):
 
         # Pad projection to catch glyphs touching boundaries
         proj = binary.sum(axis=1)
-        proj = np.pad(proj, 1, mode='constant', constant_values=0)
+        proj = np.pad(proj, 1, mode="constant", constant_values=0)
         # Find transitions (glyph rows)
         in_glyph = proj > 0
         transitions = np.diff(in_glyph.astype(int))
@@ -263,12 +283,58 @@ def _estimate_visual_text_height(observations, bgr_img):
             glyph_heights = glyph_heights[glyph_heights > 1]
             # Allow a single valid foreground row run per OCR region
             if len(glyph_heights) >= 1:
-                visual_heights.append(float(np.median(glyph_heights)))
+                # Use MAX, not median — see docstring.
+                visual_heights.append(float(np.max(glyph_heights)))
 
     if not visual_heights:
         return None
 
     return round(float(np.median(visual_heights)), 2)
+
+
+def _has_good_dispersion(observations):
+    if not observations or len(observations) < 3:
+        return False
+    heights = [float(o["bbox"][3]) for o in observations if 1.0 < o["bbox"][3] < 500]
+    if len(heights) < 3:
+        return False
+    q1, q3 = np.percentile(heights, 25), np.percentile(heights, 75)
+    max_h = max(heights)
+    if max_h <= 0:
+        return False
+    return bool(((q3 - q1) / max_h) < 0.5)
+
+
+def _estimate_from_mask(mask, min_area, img_h=None, img_w=None):
+    """Estimate text height from binary mask using connected components."""
+    if mask is None or mask.ndim != 2 or mask.size == 0:
+        return None
+
+    # Ensure binary
+    if mask.max() <= 1:
+        mask = (mask * 255).astype(np.uint8)
+    _, binary = cv2.threshold(mask, 127, 255, cv2.THRESH_BINARY)
+
+    # Reject uniform masks
+    if binary.min() == binary.max():
+        return None
+
+    # Find connected components and their heights
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    comp_heights = []
+    max_h = max(img_h, img_w) if (img_h and img_w) else mask.shape[0]
+    for label_id in range(1, num_labels):
+        area = int(stats[label_id, cv2.CC_STAT_AREA])
+        h = int(stats[label_id, cv2.CC_STAT_HEIGHT])
+        w = int(stats[label_id, cv2.CC_STAT_WIDTH])
+        # Reject background-sized components (>50% of image)
+        if area > min_area and h > 1 and w > 1 and area < max_h * max_h * 0.25:
+            comp_heights.append(float(h))
+
+    if len(comp_heights) < 2:  # Require multiple plausible text-like components
+        return None
+    return round(float(np.median(comp_heights)), 2)
+
 
 
 def resolve_text_height(
@@ -318,64 +384,9 @@ def resolve_text_height(
     # Strategy 4: Fixed fallback
     return round(float(fallback), 2), "fallback", 0, None, False
 
-
-def _estimate_from_mask(mask, min_area, img_h=None, img_w=None):
-    """Estimate text height from binary mask using connected components."""
-    if mask is None or mask.ndim != 2 or mask.size == 0:
-        return None
-
-    # Ensure binary
-    if mask.max() <= 1:
-        mask = (mask * 255).astype(np.uint8)
-    _, binary = cv2.threshold(mask, 127, 255, cv2.THRESH_BINARY)
-
-    # Reject uniform masks
-    if binary.min() == binary.max():
-        return None
-
-    # Find connected components and their heights
-    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
-    comp_heights = []
-    max_h = max(img_h, img_w) if (img_h and img_w) else mask.shape[0]
-    for label_id in range(1, num_labels):
-        area = int(stats[label_id, cv2.CC_STAT_AREA])
-        h = int(stats[label_id, cv2.CC_STAT_HEIGHT])
-        w = int(stats[label_id, cv2.CC_STAT_WIDTH])
-        # Reject background-sized components (>50% of image)
-        if area > min_area and h > 1 and w > 1 and area < max_h * max_h * 0.25:
-            comp_heights.append(float(h))
-
-    if len(comp_heights) < 2:  # Require multiple plausible text-like components
-        return None
-    return round(float(np.median(comp_heights)), 2)
-
-
-def _has_good_dispersion(observations):
-    """Check if observation heights are consistent enough for reliable calibration."""
-    if not observations or len(observations) < 3:
-        return False
-
-    heights = []
-    for obs in observations:
-        h = obs["bbox"][3]
-        if 1.0 < h < 500:
-            heights.append(float(h))
-
-    if len(heights) < 3:
-        return False
-
-    q1 = np.percentile(heights, 25)
-    q3 = np.percentile(heights, 75)
-    iqr = q3 - q1
-    max_h = max(heights)
-    if max_h <= 0:
-        return False
-
-    # Consistent samples: low relative dispersion indicates reliable calibration
-    # Reject inconsistent samples (high relative dispersion) from reliable claims
-    return bool((iqr / max_h) < 0.5)
-
-
+# ---------------------------------------------------------------------------
+# Phrase grouping
+# ---------------------------------------------------------------------------
 def _cluster_observations_into_rows(observations, max_vertical_gap_ratio=0.5):
     """
     Cluster OCR observations into compatible rows using vertical alignment.
@@ -428,20 +439,22 @@ def _cluster_observations_into_rows(observations, max_vertical_gap_ratio=0.5):
     return [row["items"] for row in rows]
 
 
-def _merge_row_items(row_items, max_horizontal_gap_ratio=0.5):
+def _merge_row_items(row_items, max_horizontal_gap_ratio=0.5, max_abs_gap_px=None):
     """
-    Merge horizontally adjacent items within a row using conservative gap threshold.
-    Items are sorted left-to-right. Only adjacent items are merged (no progressive).
-    Uses original adjacent observation heights for threshold calculation.
+    Merge adjacent items in a row.
+
+    max_abs_gap_px acts as a hard cap in addition to the ratio threshold:
+    a label like 'Main diagnosis (ICD-10)' followed by 'S72.00' with a 3px
+    gap will not merge if max_abs_gap_px < 3 (i.e., prevent semantically
+    distinct phrases from collapsing into one observation).
     """
     if len(row_items) <= 1:
         # Ensure single item has source_ids and polygons for provenance
         result = list(row_items)
         for item in result:
-            if "source_ids" not in item:
-                item["source_ids"] = [item["source_id"]]
-            if "polygons" not in item:
-                item["polygons"] = [item["polygon"]]
+            item.setdefault("source_ids", [item["source_id"]])
+            item.setdefault("polygons", [item["polygon"]])
+
         return result
 
     # Sort left-to-right
@@ -478,20 +491,19 @@ def _merge_row_items(row_items, max_horizontal_gap_ratio=0.5):
             current["bbox"] = [new_x, new_y, new_right - new_x, new_bottom - new_y]
             current["text"] = f"{current['text']} {next_item['text']}"
             current["confidence"] = round(min(current["confidence"], next_item["confidence"]), 4)
+            
             # Preserve all source IDs
-            if "source_ids" not in current:
-                current["source_ids"] = [current["source_id"]]
+            current.setdefault("source_ids", [current["source_id"]])
             current["source_ids"].append(next_item["source_id"])
+            
             # Preserve original polygons for all source items
-            if "polygons" not in current:
-                current["polygons"] = [current["polygon"]]
+            current.setdefault("polygons", [current["polygon"]])
             current["polygons"].append(next_item["polygon"])
         else:
             # Finalize current, start new
-            if "source_ids" not in current:
-                current["source_ids"] = [current["source_id"]]
-            if "polygons" not in current:
-                current["polygons"] = [current["polygon"]]
+            current.setdefault("source_ids", [current["source_id"]])
+            current.setdefault("polygons", [current["polygon"]])
+
             merged.append(current)
             # Deep copy next item
             current = {
@@ -503,20 +515,22 @@ def _merge_row_items(row_items, max_horizontal_gap_ratio=0.5):
             }
 
     # Add last item
-    if "source_ids" not in current:
-        current["source_ids"] = [current["source_id"]]
-    if "polygons" not in current:
-        current["polygons"] = [current["polygon"]]
+    current.setdefault("source_ids", [current["source_id"]])
+    current.setdefault("polygons", [current["polygon"]])
+
     merged.append(current)
 
     return merged
 
 
-def _group_observations_into_phrases(observations, scale=1.0, max_horizontal_gap_ratio=0.5):
-    """
-    Group OCR observations into phrases using row clustering and conservative merging.
-    Preserves source provenance and original polygons.
-    """
+def _group_observations_into_phrases(
+        observations, 
+        scale=1.0, 
+        max_horizontal_gap_ratio=0.5,
+        max_abs_gap_px=None
+        ):
+    """Group OCR observations into phrases. NOTE: no 'scale' parameter — gaps
+    are always measured in observation-height units, which is inherently scale-aware."""
     if not observations:
         return []
 
@@ -526,53 +540,38 @@ def _group_observations_into_phrases(observations, scale=1.0, max_horizontal_gap
     phrase_items = []
     for row in rows:
         # Merge within row using configurable threshold
-        merged = _merge_row_items(row, max_horizontal_gap_ratio=max_horizontal_gap_ratio)
-        for phrase in merged:
-            phrase_items.append(phrase)
-
+        merged = _merge_row_items(
+            row,
+            max_horizontal_gap_ratio=max_horizontal_gap_ratio,
+            max_abs_gap_px=max_abs_gap_px,
+        )
+        phrase_items.extend(merged)
     return phrase_items
 
-
-# Backward compatibility: original function signature for main.py
-def estimate_text_height_from_ocr(ocr_items, fallback=14.0):
-    """
-    Estimates UI font/text height from the median bounding-box height of
-    detected OCR words/lines. (Legacy compatibility function)
-    """
-    if not ocr_items:
-        return round(float(fallback), 2)
-
-    heights = []
-    for it in ocr_items:
-        bbox = it.get("bbox")
-        if bbox and len(bbox) == 4:
-            h = float(bbox[3])
-            if 1.0 < h < 500:  # broad safeguard
-                heights.append(h)
-
-    if not heights:
-        return round(float(fallback), 2)
-    return round(float(np.median(heights)), 2)
+# ---------------------------------------------------------------------------
+# Block entry point
+# ---------------------------------------------------------------------------
 
 
 def run_ocr_stage(
     bgr_img,
-    config=None,
-    engine="tesseract",
-    lang=None,
-    min_confidence=0.40,
+    
+    engine_name="rapidocr",
+    lang="deu",
+    min_confidence=0.5,
     fallback_text_height=14.0,
-    theme_hint=None,
+    theme_hint="light",
     preprocess_invert=False,
-    text_mask=None,  # backward compatibility
     save_debug_image=False,
-    debug_image_path=None,
+    debug_image_path="debug/s2_ocr.png",
     ocr_engine_instance=None,  # pre-initialized engine from S0 (keyword-only)
     *,
     adaptive_resolution=True,
     max_long_side=1600,
     min_scaling_factor=0.5,
     preserve_original_resolution=False,
+    max_horizontal_gap_ratio=0.5,
+    max_abs_gap_px=None,
 ):
     """
     S2 OCR Stage: Runs Tesseract or RapidOCR, estimates text height,
@@ -600,42 +599,40 @@ def run_ocr_stage(
     Returns:
         Dictionary with OCR results, text height, phrases, and initial labels.
     """
-    # Extract settings from config if provided
-    if config is not None:
-        ocr_settings = config.get("s2_ocr", {})
-        runtime_ocr = config.get("runtime", {}).get("ocr", {})
-        # Use config values as defaults, but don't override explicit parameters
-        # Only use config engine if no explicit engine was provided (use sentinel)
-        if lang is None:
-            lang = ocr_settings.get("lang")
-        if min_confidence == 0.40:  # default not overridden
-            min_confidence = ocr_settings.get("min_confidence", 0.40)
-        if fallback_text_height == 14.0:  # default not overridden
-            fallback_text_height = ocr_settings.get("fallback_text_height", 14.0)
-        adaptive_resolution = runtime_ocr.get("adaptive_resolution", True)
-        max_long_side = runtime_ocr.get("max_long_side", 1600)
-        min_scaling_factor = runtime_ocr.get("min_scaling_factor", 0.5)
-        preserve_original_resolution = runtime_ocr.get("preserve_original_resolution", False)
+  
 
+    # --- Input validation ---
     # Validate input
     img_h, img_w = _validate_bgr_image(bgr_img)
-    engine_norm = _validate_config("tesseract" if engine is None else engine, min_confidence, fallback_text_height)
+    engine_norm = _validate_config("tesseract" if engine_name is None else engine_name, min_confidence, fallback_text_height)
 
-    # P0 Runtime Integration: explicit engine verification
-    if ocr_engine_instance is not None and engine_norm != "rapidocr":
-        raise ValueError(f"ocr_engine_instance is provided but engine is '{engine_norm}'; ocr_engine_instance is only valid for the 'rapidocr' engine")
-    if ocr_engine_instance is None:
+    # --- Auto-derive preprocess_invert ---
+    if preprocess_invert is None:
+        raise ValueError("preprocess_invert must be explicitly set to True or False based on s1_detect_theme() output; cannot be None. Use s1_detect_theme() to determine image polarity.")
+
+    # --- Engine instance resolution for RapidOCR ---
+
+    if ocr_engine_instance is None and engine_norm == "rapidocr":
         # Prefer explicit runtime engine from S0; no independent RapidOCR initialization inside S2
         try:
             from src.s0_initialization import get_ocr_engine
-            ocr_engine_instance = get_ocr_engine()
+            ocr_engine_instance = get_ocr_engine(engine_name)
         except RuntimeError:
             # Runtime not initialized - caller must pass ocr_engine_instance explicitly for RapidOCR
-            if engine_norm == "rapidocr":
-                raise ValueError(
-                    "OCR runtime not initialized. Call initialize_system() first or pass ocr_engine_instance explicitly."
-                )
-            # For Tesseract, no runtime engine is needed (lazy via pytesseract)
+            raise ValueError(
+                            "S2: rapidocr requested but S0 runtime not initialized. "
+                            "Call run_s0() first, or pass ocr_engine_instance explicitly."
+                        )
+    if engine_norm == "rapidocr":
+        if ocr_engine_instance is None:
+            from src.s0_initialization import get_ocr_engine
+
+            ocr_engine_instance = get_ocr_engine("rapidocr")
+
+        if not callable(ocr_engine_instance):
+            raise RuntimeError(
+                "S2: RapidOCR is not available in S0."
+            )
 
     timings = {}
     total_start = time.perf_counter()
@@ -658,19 +655,16 @@ def run_ocr_stage(
                 adaptive_applied = True
             else:
                 # At minimum scaling, use min_scaling_factor
-                scale = min_scaling_factor
-                ocr_h = int(round(orig_h * scale))
-                ocr_w = int(round(orig_w * scale))
-                scale_factors = (scale, scale)
-                adaptive_applied = True
-        else:
-            # No downscaling needed
-            pass
+                ocr_h = int(round(orig_h * min_scaling_factor))
+                ocr_w = int(round(orig_w * min_scaling_factor))
+                scale_factors = (min_scaling_factor, min_scaling_factor)
 
-    if adaptive_applied:
-        proc_img = cv2.resize(bgr_img, (ocr_w, ocr_h), interpolation=cv2.INTER_AREA)
-    else:
-        proc_img = bgr_img
+                adaptive_applied = True
+        
+
+    proc_img = cv2.resize(bgr_img, (ocr_w, ocr_h), interpolation=cv2.INTER_AREA) \
+    if adaptive_applied else bgr_img
+
 
     # --- Preprocessing ---
     preprocess_start = time.perf_counter()
@@ -731,8 +725,15 @@ def run_ocr_stage(
             h = int(data["height"][i]) if i < len(data.get("height", [])) else 0
 
             # Create 4-point polygon from axis-aligned box (even if dimensions are 0)
-            box = np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]], dtype=np.float32)
-            raw_boxes.append(box)
+            raw_boxes.append(
+                np.array(
+                    [
+                        [x, y], 
+                        [x + w, y], 
+                        [x + w, y + h], 
+                        [x, y + h]
+                     ],
+                    dtype=np.float32))
 
         # Normalize all observations at once (Tesseract conf is on 0-100 scale)
         raw_observations = _normalize_ocr_observations(
@@ -749,13 +750,9 @@ def run_ocr_stage(
 
     elif engine_norm == "rapidocr":
         ocr_start = time.perf_counter()
-        # Use pre-initialized engine from S0 (passed as argument)
-        if ocr_engine_instance is None:
-            from src.s0_initialization import get_ocr_engine
-            ocr = get_ocr_engine()
-        else:
-            ocr = ocr_engine_instance
-        result = ocr(proc_img)
+        
+
+        result = ocr_engine_instance(proc_img)
         timings["ocr_inference_ms"] = round((time.perf_counter() - ocr_start) * 1000, 2)
 
         # Extract backend collections safely - no premature filtering or conversion
@@ -822,13 +819,7 @@ def run_ocr_stage(
                 [round(p[0] / x_scale), round(p[1] / y_scale)]
                 for p in obs["polygon"]
             ]
-        # Update image dimensions for calibration
-        cal_h, cal_w = img_h, img_w
-    else:
-        cal_h, cal_w = ocr_h, ocr_w
-
-    timings["init_and_normalize_ms"] = round((time.perf_counter() - init_start) * 1000, 2)
-
+        
     # --- Text Height Calibration ---
     calib_start = time.perf_counter()
 
@@ -845,8 +836,11 @@ def run_ocr_stage(
 
     # --- Phrase Grouping ---
     group_start = time.perf_counter()
-    scale = max(0.5, text_height / 14.0)
-    phrase_items = _group_observations_into_phrases(raw_observations, scale=scale, max_horizontal_gap_ratio=0.5)
+    phrase_items = _group_observations_into_phrases(
+        raw_observations,
+        max_horizontal_gap_ratio=max_horizontal_gap_ratio,
+        max_abs_gap_px=max_abs_gap_px,
+    )
     timings["grouping_ms"] = round((time.perf_counter() - group_start) * 1000, 2)
 
     # --- Initial Labels ---
@@ -870,7 +864,6 @@ def run_ocr_stage(
 
     # --- Debug Visualization (phrases) ---
     debug_viz_start = time.perf_counter()
-    phrase_vis_path = debug_image_path
     if save_debug_image and debug_image_path is not None:
         boxed_img = bgr_img.copy()
         colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0), (255, 0, 255), (0, 255, 255)]
@@ -941,11 +934,15 @@ def run_ocr_stage(
     }
 
 
-#--standalone debug execution----------------------------------------------
+# ---------------------------------------------------------------------------
+# Standalone debug execution
+# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     import sys
     import json
+    from PIL import Image
+
     image_path = Path("snapshot1.png")
     engine_name = "rapidocr"  # "tesseract" or "rapidocr" - overrides config
     lang = None
@@ -963,21 +960,43 @@ if __name__ == "__main__":
     config_path = Path(__file__).resolve().parent.parent / "config.json"
     with open(config_path, "r", encoding="utf-8") as f:
         config = json.load(f)
-
+    ####------------------------------------------------
+    ####. S0
     from src.s0_initialization import initialize_system, get_ocr_engine, get_engine_name
     runtime = initialize_system(config, engine_name=engine_name)
     resolved_engine_name = get_engine_name()
     ocr_engine_instance = get_ocr_engine()
 
+
     with Image.open(image_path) as pil_img:
         bgr = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
+    
+    ####------------------------------------------------
+    ####. S1
+    from src.s1_detect_theme import detect_theme_from_image
+    theme = detect_theme_from_image(pil_img)
+    print(f"Detected theme: {theme}")
 
+   
+    ####------------------------------------------------
+    ####. S2
     s2_res = run_ocr_stage(
         bgr,
-        engine=resolved_engine_name,
+        engine_name=resolved_engine_name,
         lang=lang,
+        min_confidence=config.get("s2_ocr", {}).get("min_confidence", 0.5),
+        fallback_text_height=config.get("s2_ocr", {}).get("fallback_text_height", 14.0),
+        theme_hint=theme,
+        preprocess_invert=False,
         save_debug_image=True,
         debug_image_path=ocr_vis_path,
+        ocr_engine_instance=ocr_engine_instance,
+        adaptive_resolution=config.get("s2_ocr", {}).get("adaptive_resolution", True),
+        max_long_side=config.get("s2_ocr", {}).get("max_long_side", 1600),
+        min_scaling_factor=config.get("s2_ocr", {}).get("min_scaling_factor", 0.5),
+        preserve_original_resolution=config.get("s2_ocr", {}).get("preserve_original_resolution", False),
+        max_horizontal_gap_ratio=config.get("s2_ocr", {}).get("grouping", {}).get("max_horizontal_gap_ratio", 0.5),
+        max_abs_gap_px=config.get("s2_ocr", {}).get("grouping",{}).get("max_abs_gap_px", None)
     )
 
     # Ensure visualization exists

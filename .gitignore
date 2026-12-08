@@ -12,5 +12,7 @@ wheels/
 *.png
 *.jpg
 *.jpeg
+*.zip
+*.tar.gz
 .env
 .env.*

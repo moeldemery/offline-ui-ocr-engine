@@ -1,8 +1,16 @@
 """
-S3 - Preprocessing: Edge extraction and text evidence generation
+S3 - Preprocessing: Edge extraction and text evidence generation (FROZEN)
 
-Produces border edges and text evidence masks for downstream geometry detection.
+BLOCK CONTRACT:
+    - Emits files ONLY when save_debug_images=True.
+    - Pure function; no module-level state.
+    - Config: 's3' preferred, 's3_preprocess' legacy fallback.
+    - Output: (border_img, text_mask) where border_img contains widget borders
+      AND text glyph edges; text_mask isolates text-only evidence for S4.
+    - theme_hint is accepted for diagnostics but not used in computation
+      (dual-polarity processing makes it unnecessary).
 """
+
 
 from pathlib import Path
 import json
@@ -12,7 +20,12 @@ import numpy as np
 from PIL import Image
 
 
-def _validate_grayscale_image(gray: np.ndarray) -> tuple[int, int]:
+
+# ---------------------------------------------------------------------------
+# Input / parameter validation
+# ---------------------------------------------------------------------------
+
+def _validate_grayscale_image(gray):
     """Validate grayscale input as nonempty uint8 2D array. Returns (h, w)."""
     if gray is None:
         raise ValueError("Input image is None")
@@ -227,7 +240,6 @@ def extract_borders_and_text_mask_single_polarity(
 
 def build_border_map_from_array(
     bgr_img,
-    config=None,
     scale=1.0,
     theme_hint=None,
     canny_low=50,
@@ -266,21 +278,6 @@ def build_border_map_from_array(
     Returns:
         Dictionary with border_img (uint8), text_mask (uint8 or None), and metadata
     """
-    # Extract settings from config if provided
-    if config is not None:
-        preprocess_settings = config.get("s3_preprocess", {})
-        # Use config values as defaults, overridden by explicit parameters
-        if scale == 1.0:  # default not overridden
-            scale = preprocess_settings.get("scale", 1.0)
-        if canny_low == 50:  # default not overridden
-            canny_low = preprocess_settings.get("canny_low", 50)
-        if canny_high == 140:  # default not overridden
-            canny_high = preprocess_settings.get("canny_high", 140)
-        if blackhat_thresh == 48:  # default not overridden
-            blackhat_thresh = preprocess_settings.get("blackhat_thresh", 48)
-        if generate_text_mask is True:  # default not overridden
-            generate_text_mask = preprocess_settings.get("generate_text_mask", True)
-
     start_time = time.perf_counter()
 
     # Input validation
@@ -374,7 +371,9 @@ def build_border_map_from_path(
     *,
     generate_text_mask=True,
     save_debug_images=False,
-    debug_prefix=None,
+    debug_borders_path=None,
+    debug_text_mask_path=None,
+    
 ):
     path = Path(image_path)
     # Standalone (relative) paths resolve against the project directory, not
@@ -397,7 +396,8 @@ def build_border_map_from_path(
         blackhat_thresh=blackhat_thresh,
         generate_text_mask=generate_text_mask,
         save_debug_images=save_debug_images,
-        debug_prefix=debug_prefix,
+        debug_borders_path=debug_borders_path,
+        debug_text_mask_path=debug_text_mask_path,
     )
 
 
@@ -405,7 +405,9 @@ def build_border_map_from_path(
 
 if __name__ == "__main__":
     import sys
-    image_path = Path("snapshot1.png")
+    project_dir = Path(__file__).resolve().parent.parent
+    image_path = project_dir / "snapshot1.png"
+    
     debug_dir = Path(__file__).resolve().parent.parent / "debug" / image_path.stem
     debug_dir.mkdir(parents=True, exist_ok=True)
     stem = image_path.stem
@@ -414,15 +416,33 @@ if __name__ == "__main__":
     output_path = debug_dir / f"s3_{stem}.json"
 
     if not image_path.exists():
-        print(f"Image not found: {image_path}")
-        sys.exit(1)
+            print(f"Image not found: {image_path}")
+            sys.exit(1)
+    
+    ####. S1
+    from src.s1_detect_theme import detect_theme_from_image
+    from PIL import Image
+
+    with Image.open(image_path) as pil_img:
+            bgr = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
+    s1_output = detect_theme_from_image(pil_img)
+    theme = s1_output.get("detected_theme")
+    print(f"Detected theme: {theme}")
+
+    
 
     result = build_border_map_from_path(
         image_path,
         scale=1.0,
+        theme_hint=theme,
+        canny_low=50,
+        canny_high=140,
+        blackhat_thresh=48,
+        generate_text_mask=True,
         save_debug_images=True,
         debug_borders_path=borders_path,
         debug_text_mask_path=text_mask_path,
+
     )
 
     serializable = {

@@ -1,13 +1,13 @@
 """
-S1 - Global image calibration
+S1 - Global image calibration (FROZEN)
 
-Target: Detect whether the image is predominantly light or dark based on median luma.
+Detects whether an image is predominantly light or dark based on median luma.
 
-Image validation
-Global brightness statistics
-Theme estimation
-Image dimensions
-Calibration diagnostics
+BLOCK CONTRACT:
+    - Emits NO files. All diagnostics live in the returned dict.(except standalone/debug)
+    - Pure function: no module-level state, no side effects.
+    - Standalone run prints to stdout only (no file writes).
+    - Config is read from either the 's1_theme' namespace.
 """
 
 from PIL import Image, ImageStat
@@ -74,8 +74,8 @@ def detect_theme_from_image(
     if width <= 0 or height <= 0:
         raise ValueError("Image dimensions must be positive.")
 
-    # Check image mode - accept RGB, grayscale, and opaque RGBA
-    supported_modes = {"RGB", "L", "RGBA"}
+    # Check image mode - accept RGB, grayscale, and opaque RGBA , Palette PNG
+    supported_modes = {"RGB", "L", "RGBA", "P"}
     if img.mode not in supported_modes:
         raise ValueError(f"Unsupported image mode: {img.mode}. Supported modes: RGB, L, RGBA")
 
@@ -134,7 +134,9 @@ def detect_theme_from_image(
         gray_thumb.close()
 
 
-#--standalone debug execution----------------------------------------------
+# ---------------------------------------------------------------------------
+# Standalone debug execution
+# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     from pathlib import Path

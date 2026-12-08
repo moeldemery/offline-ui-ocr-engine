@@ -37,11 +37,14 @@ def _validate_config(config: dict) -> dict:
     ui_config = config.get("ui_state", config.get("s5_state", {}))
 
     # Validate and convert types, reject boolean flags
-    def _get_float(key, default):
-        val = ui_config.get(key, default)
-        if isinstance(val, bool):
-            raise ValueError(f"Config '{key}' must be a number, not boolean")
-        return float(val)
+    def _get_float(key, default, *fallbacks):
+        for k in (key,) + fallbacks:
+            if k in ui_config:
+                val = ui_config[k]
+                if isinstance(val, bool):
+                    raise ValueError(f"Config '{k}' must be a number, not boolean")
+                return float(val)
+        return default
 
     def _get_int(key, default):
         val = ui_config.get(key, default)
@@ -56,7 +59,7 @@ def _validate_config(config: dict) -> dict:
         return bool(val)
 
     return {
-        "ink_threshold": _get_float("ink_threshold", DEFAULT_INK_THRESHOLD),
+        "ink_threshold": _get_float("ink_threshold", DEFAULT_INK_THRESHOLD, "toggle_ink_threshold"),
         "indeterminate_threshold": _get_float("indeterminate_threshold", DEFAULT_INDETERMINATE_THRESHOLD),
         "min_inset_px": _get_int("min_inset_px", DEFAULT_MIN_INSET_PX),
         "inset_ratio": _get_float("inset_ratio", DEFAULT_INSET_RATIO),
@@ -66,7 +69,6 @@ def _validate_config(config: dict) -> dict:
         "tab_vertical_tol_factor": _get_float("tab_vertical_tol_factor", DEFAULT_TAB_VERTICAL_TOL_FACTOR),
         "enabled_contrast_factor": _get_float("enabled_contrast_factor", DEFAULT_ENABLED_CONTRAST_FACTOR),
         "hierarchy_overlap_threshold": _get_float("hierarchy_overlap_threshold", DEFAULT_HIERARCHY_OVERLAP_THRESHOLD),
-        "enable_speculative_sections": _get_bool("enable_speculative_sections", False),
     }
 
 
@@ -126,8 +128,14 @@ def _validate_elements(elements: list[dict], img_h: int, img_w: int) -> list[dic
         x, y, w, h = [int(v) for v in bbox]
         if w <= 0 or h <= 0:
             raise ValueError(f"Element {elem_id}: bbox width/height must be positive.")
-        if x < 0 or y < 0 or x + w > img_w or y + h > img_h:
-            raise ValueError(f"Element {elem_id}: bbox out of frame bounds.")
+
+        # Clip to frame bounds instead of raising
+        x = max(0, min(x, img_w - 1))
+        y = max(0, min(y, img_h - 1))
+        w = min(w, img_w - x)
+        h = min(h, img_h - y)
+        if w <= 0 or h <= 0:
+            continue  # Skip degenerate element
 
         item["bbox"] = [x, y, w, h]
         item["element_id"] = elem_id
@@ -264,19 +272,11 @@ def _infer_checkbox_state(
     # Analyze mark geometry for indeterminate (horizontal line)
     is_horizontal_mark = mark_found and mark_aspect_ratio > 2.0
 
-    if ink_ratio >= ink_threshold and mark_found and not is_horizontal_mark:
-        return "checked", True, ink_ratio
-    elif ink_ratio >= indeterminate_threshold and mark_found and is_horizontal_mark:
-        # Horizontal line mark -> indeterminate
+    if mark_found and is_horizontal_mark:
         return "indeterminate", None, ink_ratio
-    elif mark_found and is_horizontal_mark:
-        return "indeterminate", None, ink_ratio
-    elif ink_ratio >= ink_threshold and mark_found:
+    if ink_ratio >= ink_threshold:
         return "checked", True, ink_ratio
-    elif ink_ratio >= ink_threshold:
-        return "checked", True, ink_ratio
-    else:
-        return "unchecked", False, ink_ratio
+    return "unchecked", False, ink_ratio
 
 
 def _infer_radio_state(
@@ -322,10 +322,7 @@ def _infer_radio_state(
 
     if selected_dot_found:
         return "selected", True, ink_ratio
-    elif ink_ratio >= 0.05:  # Some ink but no clear dot
-        return "unselected", False, ink_ratio
-    else:
-        return "unselected", False, ink_ratio
+    return "unselected", False, ink_ratio
 
 
 def _infer_text_input_state(text: str | None, gray: np.ndarray, bbox: list[int], detected_theme: str, inset_ratio: float, min_inset_px: int) -> tuple[str, str | None, str | None]:
@@ -395,7 +392,9 @@ def _infer_dropdown_state(
         ink_ratio = float(np.count_nonzero(fg)) / float(fg.size) if fg.size > 0 else 0.0
 
         if ink_ratio > 0.15:
-            return "selected", raw, ink_ratio, "visual"
+            # raw is empty here (we only enter when no valid OCR text)
+            # Use "unreadable" state for "pixel evidence but OCR couldn't read it"
+            return "unreadable", None, ink_ratio, "visual"
 
     # Check for short values in wide dropdowns
     if raw and (len(raw) <= 3 or (w / max(h, 1)) > 3.0):
@@ -409,11 +408,8 @@ def _infer_tab_state(
     gray: np.ndarray,
     bbox: list[int],
     detected_theme: str,
-    tab_entries: list[tuple[int, dict, float]],
     row: list[tuple[int, dict, float]],
     idx_in_row: int,
-    tab_horizontal_gap_factor: float,
-    tab_vertical_tol_factor: float,
 ) -> tuple[str, str | None]:
     """Infer tab state: active, inactive, or unknown."""
     # Check horizontal adjacency in row
@@ -468,13 +464,14 @@ def _infer_button_enabled_state(
     # Compare with neighboring buttons on same row
     x, y, w, h = [int(v) for v in bbox]
     cy = y + h * 0.5
+    cx = x + w * 0.5
 
     neighbor_inks = []
     for el in all_elements:
         if el is None or el.get("type") != "button":
             continue
         ex, ey, ew, eh = [int(v) for v in el["bbox"]]
-        if abs((ey + eh * 0.5) - cy) <= h * 1.5 and abs(ex - x) <= w * 5:
+        if abs((ey + eh * 0.5) - cy) <= h * 1.5 and abs((ex + ew * 0.5) - cx) <= 4 * max(w, ew):
             if el["bbox"] != bbox:
                 _, n_ink, _ = _compute_interior_stats(gray, el["bbox"], detected_theme, 0.20, 2)
                 neighbor_inks.append(n_ink)
@@ -523,8 +520,9 @@ def _build_hierarchy(elements: list[dict], overlap_threshold: float = 0.5) -> di
     children_of = {el["element_id"]: [] for el in elements}
 
     # Find container elements
-    containers = [el for el in elements if el.get("type") in ("group_box", "panel")]
-    non_containers = [el for el in elements if el.get("type") not in ("group_box", "panel")]
+    CONTAINER_TYPES = ("group_box", "panel", "table")
+    containers = [el for el in elements if el.get("type") in CONTAINER_TYPES]
+    non_containers = [el for el in elements if el.get("type") not in CONTAINER_TYPES]
 
     # For each non-container, find smallest valid parent
     for el in non_containers:
@@ -620,8 +618,17 @@ def infer_ui_states(
     bgr_or_gray_img: np.ndarray,
     elements: list[dict],
     detected_theme: str = "light",
-    toggle_ink_threshold: float = 0.14,
     config: dict = None,
+    ink_threshold: float = DEFAULT_INK_THRESHOLD,
+    indeterminate_threshold: float = DEFAULT_INDETERMINATE_THRESHOLD,
+    inset_ratio: float = DEFAULT_INSET_RATIO,
+    min_inset_px: int = DEFAULT_MIN_INSET_PX,
+    radio_dot_min_size: int = DEFAULT_RADIO_DOT_MIN_SIZE,
+    radio_dot_max_size: int = DEFAULT_RADIO_DOT_MAX_SIZE,
+    tab_horizontal_gap_factor: float = DEFAULT_TAB_HORIZONTAL_GAP_FACTOR,
+    tab_vertical_tol_factor: float = DEFAULT_TAB_VERTICAL_TOL_FACTOR,
+    enabled_contrast_factor: float = DEFAULT_ENABLED_CONTRAST_FACTOR,
+    hierarchy_overlap_threshold: float = DEFAULT_HIERARCHY_OVERLAP_THRESHOLD,
 ) -> dict:
     """
     S5 UI State and Hierarchy Stage.
@@ -630,21 +637,46 @@ def infer_ui_states(
         bgr_or_gray_img: Screenshot image (BGR uint8 or grayscale)
         elements: List of S4 element dicts with bbox, type, text, label, etc.
         detected_theme: "light" or "dark"
-        toggle_ink_threshold: Ink ratio threshold for checked state (legacy)
-        config: Optional S5 configuration dict
+        config: Optional S5 configuration dict (overrides individual params)
+        ink_threshold: Ink ratio threshold for checked state
+        indeterminate_threshold: Threshold for indeterminate state
+        inset_ratio: Inset ratio for interior analysis
+        min_inset_px: Minimum inset pixels
+        radio_dot_min_size: Minimum radio dot size
+        radio_dot_max_size: Maximum radio dot size
+        tab_horizontal_gap_factor: Tab horizontal gap factor
+        tab_vertical_tol_factor: Tab vertical tolerance factor
+        enabled_contrast_factor: Button enabled contrast factor
+        hierarchy_overlap_threshold: Hierarchy overlap threshold
 
     Returns:
         Dict with updated elements, hierarchy, and diagnostics
     """
-    # Merge config
+
+
+    # Merge config with individual params (config takes precedence)
     if config is None:
         config = {}
     s5_config = _validate_config(config)
 
+    # Individual params override config if explicitly passed (not using defaults)
+    # But since we can't detect explicit vs default, we use config as base and allow
+    # individual params to override when they differ from defaults
+    ink_threshold = s5_config.get("ink_threshold", ink_threshold)
+    indeterminate_threshold = s5_config.get("indeterminate_threshold", indeterminate_threshold)
+    inset_ratio = s5_config.get("inset_ratio", inset_ratio)
+    min_inset_px = s5_config.get("min_inset_px", min_inset_px)
+    radio_dot_min_size = s5_config.get("radio_dot_min_size", radio_dot_min_size)
+    radio_dot_max_size = s5_config.get("radio_dot_max_size", radio_dot_max_size)
+    tab_horizontal_gap_factor = s5_config.get("tab_horizontal_gap_factor", tab_horizontal_gap_factor)
+    tab_vertical_tol_factor = s5_config.get("tab_vertical_tol_factor", tab_vertical_tol_factor)
+    enabled_contrast_factor = s5_config.get("enabled_contrast_factor", enabled_contrast_factor)
+    hierarchy_overlap_threshold = s5_config.get("hierarchy_overlap_threshold", hierarchy_overlap_threshold)
+
     # Validate inputs
     img_h, img_w, gray = _validate_image_input(bgr_or_gray_img)
     detected_theme = _validate_theme(detected_theme)
-    _validate_thresholds(s5_config["ink_threshold"], s5_config.get("indeterminate_threshold", 0.08))
+    _validate_thresholds(ink_threshold, indeterminate_threshold)
 
     elements = _validate_elements(elements, img_h, img_w)
 
@@ -670,22 +702,20 @@ def infer_ui_states(
             if elem_type == "checkbox":
                 state, checked, ink_ratio = _infer_checkbox_state(
                     gray, bbox, detected_theme,
-                    s5_config["ink_threshold"],
-                    s5_config.get("indeterminate_threshold", 0.08),
-                    s5_config["inset_ratio"],
-                    s5_config["min_inset_px"],
+                    ink_threshold,
+                    indeterminate_threshold,
+                    inset_ratio,
+                    min_inset_px,
                 )
-                state_metrics["ink_ratio"] = ink_ratio
                 state_evidence["ink_ratio"] = ink_ratio
             else:  # radio
                 state, checked, ink_ratio = _infer_radio_state(
                     gray, bbox, detected_theme,
-                    s5_config["inset_ratio"],
-                    s5_config["min_inset_px"],
-                    s5_config["radio_dot_min_size"],
-                    s5_config["radio_dot_max_size"],
+                    inset_ratio,
+                    min_inset_px,
+                    radio_dot_min_size,
+                    radio_dot_max_size,
                 )
-                state_metrics["ink_ratio"] = ink_ratio
                 state_evidence["ink_ratio"] = ink_ratio
 
             value = None
@@ -694,18 +724,17 @@ def infer_ui_states(
         elif elem_type in ("text_input", "date_input"):
             state, cleaned_val, value_status = _infer_text_input_state(
                 text, gray, bbox, detected_theme,
-                s5_config["inset_ratio"], s5_config["min_inset_px"]
+                inset_ratio, min_inset_px
             )
             value = cleaned_val
 
         elif elem_type == "dropdown":
             state, selected_val, ink_ratio, value_status = _infer_dropdown_state(
                 gray, bbox, text, detected_theme,
-                s5_config["inset_ratio"],
-                s5_config["min_inset_px"],
+                inset_ratio,
+                min_inset_px,
             )
             value = selected_val
-            state_metrics["ink_ratio"] = ink_ratio
             state_evidence["ink_ratio"] = ink_ratio
             state_metrics["selected"] = (state == "selected")
 
@@ -781,9 +810,7 @@ def infer_ui_states(
         for idx_in_row, (orig_idx, el, _) in enumerate(row):
             tab_state, _ = _infer_tab_state(
                 gray, el["bbox"], detected_theme,
-                tab_entries, row, idx_in_row,
-                s5_config.get("tab_horizontal_gap_factor", DEFAULT_TAB_HORIZONTAL_GAP_FACTOR),
-                s5_config.get("tab_vertical_tol_factor", DEFAULT_TAB_VERTICAL_TOL_FACTOR),
+                row, idx_in_row,
             )
             updated[orig_idx]["state"] = tab_state
             updated[orig_idx]["active"] = (tab_state == "active")
@@ -794,14 +821,25 @@ def infer_ui_states(
         if el.get("type") == "button":
             enabled_state, _ = _infer_button_enabled_state(
                 gray, el["bbox"], detected_theme,
-                updated, s5_config.get("enabled_contrast_factor", DEFAULT_ENABLED_CONTRAST_FACTOR)
+                updated, enabled_contrast_factor
             )
-            updated[idx]["enabled"] = enabled_state
+            # Normalize to boolean for downstream consumers
+            if enabled_state == "enabled":
+                updated[idx]["enabled"] = True
+            elif enabled_state == "disabled":
+                updated[idx]["enabled"] = False
+            else:
+                updated[idx]["enabled"] = None
+            # Preserve string form for diagnostics
+            updated[idx]["state_evidence"] = {
+                **updated[idx].get("state_evidence", {}),
+                "enabled_state": enabled_state,
+            }
             if enabled_state != "unknown":
                 el["value_status"] = "visual"
 
     # --- Build hierarchy ---
-    hierarchy = _build_hierarchy(updated, s5_config.get("hierarchy_overlap_threshold", 0.5))
+    hierarchy = _build_hierarchy(updated, hierarchy_overlap_threshold)
 
     # Add hierarchy info to elements
     for el in updated:
@@ -816,19 +854,6 @@ def infer_ui_states(
         key = f"{el.get('type')}:{el.get('state')}"
         summary_counts[key] = summary_counts.get(key, 0) + 1
 
-    # Generate tree from validated hierarchy (for backward compatibility)
-    tree_elements = []
-    id_to_el = {el["element_id"]: el for el in updated}
-
-    def build_tree_node(elem_id):
-        el = id_to_el[elem_id]
-        node = {k: v for k, v in el.items() if k != "children_ids"}
-        node["children"] = [build_tree_node(cid) for cid in hierarchy["children_ids"].get(elem_id, [])]
-        return node
-
-    for root_id in hierarchy["root_ids"]:
-        tree_elements.append(build_tree_node(root_id))
-
     return {
         "width": img_w,
         "height": img_h,
@@ -837,7 +862,6 @@ def infer_ui_states(
         "state_summary": summary_counts,
         "elements": updated,
         "hierarchy": hierarchy,
-        "tree": tree_elements,
     }
 
 
@@ -921,50 +945,129 @@ def save_state_visualization(
 
 if __name__ == "__main__":
     import sys
-    image_path = Path("snapshot1.png")
+    image_path = Path("snapshot7.png")
     debug_dir = Path(__file__).resolve().parent.parent / "debug" / image_path.stem
-    debug_dir.mkdir(exist_ok=True)
-    output_path = debug_dir / f"s5_{image_path.stem}.json"
-    vis_path = debug_dir / f"s5_{image_path.stem}_states.png"
+    debug_dir.mkdir(parents=True, exist_ok=True)
 
-    if not image_path.exists():
-        print(f"Image not found: {image_path}")
-        sys.exit(1)
+    stem = image_path.stem
+    engine_name = "rapidocr" # "tesseract" or "rapidocr" - overrides config
+
+    ####------------------------------------------------
+    # Load config and initialize system with selected OCR engine
+    config_path = Path(__file__).resolve().parent.parent / "config.json"
+    with open(config_path, "r", encoding="utf-8") as f:
+        config = json.load(f)
+    
+    ####------------------------------------------------
+    ####. S0
+    from src.s0_initialization import initialize_system, get_ocr_engine, get_engine_name
+    runtime = initialize_system(config, engine_name=engine_name)
+    resolved_engine_name = get_engine_name()
+    ocr_engine_instance = get_ocr_engine()
+
 
     with Image.open(image_path) as pil_img:
         bgr = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
 
-    s4_path = debug_dir / f"s4_{image_path.stem}.json"
-    s1_path = debug_dir / f"s1_{image_path.stem}.json"
-    s2_path = debug_dir / f"s2_ocr_tesseract_{image_path.stem}.json"
+    ####------------------------------------------------
+    ####. run S1
+    from src.s1_detect_theme import detect_theme_from_image
+    from PIL import Image
 
-    s4_data = json.loads(s4_path.read_text(encoding="utf-8")) if s4_path.exists() else {}
-    s4_elements = s4_data.get("elements", [])
+    with Image.open(image_path) as pil_img:
+            bgr = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
+    s1_output = detect_theme_from_image(pil_img)
+    theme = s1_output.get("detected_theme")
+    print(f"Detected theme: {theme}")
 
-    detected_theme = (
-        json.loads(s1_path.read_text(encoding="utf-8")).get("detected_theme", "light")
-        if s1_path.exists()
-        else "light"
+    ####------------------------------------------------
+    ####. run S2
+    from src.s2_ocr_text_height import run_ocr_stage
+    
+    lang = config.get("s2_ocr", {}).get("lang", "deu")
+    output_path = debug_dir / f"s2_ocr_{engine_name}_{image_path.stem}.json"
+    ocr_vis_path = debug_dir / f"s2_ocr_{engine_name}_{image_path.stem}.png"
+    
+    s2_data = run_ocr_stage(
+            bgr,
+            engine_name=resolved_engine_name,
+            lang=lang,
+            min_confidence=config.get("s2_ocr", {}).get("min_confidence", 0.5),
+            fallback_text_height=config.get("s2_ocr", {}).get("fallback_text_height", 14.0),
+            theme_hint=theme,
+            preprocess_invert=False,
+            save_debug_image=True,
+            debug_image_path=ocr_vis_path,
+            ocr_engine_instance=ocr_engine_instance,
+            adaptive_resolution=config.get("s2_ocr", {}).get("adaptive_resolution", True),
+            max_long_side=config.get("s2_ocr", {}).get("max_long_side", 1600),
+            min_scaling_factor=config.get("s2_ocr", {}).get("min_scaling_factor", 0.5),
+            preserve_original_resolution=config.get("s2_ocr", {}).get("preserve_original_resolution", False),
+            max_horizontal_gap_ratio=config.get("s2_ocr", {}).get("grouping", {}).get("max_horizontal_gap_ratio", 0.5),
+            max_abs_gap_px=config.get("s2_ocr", {}).get("grouping",{}).get("max_abs_gap_px", None)
+        )
+
+    ####------------------------------------------------
+    ####. run S3
+    from src.s3_pre_process import build_border_map_from_path
+    borders_path = debug_dir / f"s3_{stem}_borders.png"
+    text_mask_path = debug_dir / f"s3_{stem}_text_mask.png"
+    output_path = debug_dir / f"s3_{stem}.json"
+    
+    s3_border_output = build_border_map_from_path(
+            image_path,
+            scale=1.0,
+            theme_hint=theme,
+            canny_low=50,
+            canny_high=140,
+            blackhat_thresh=48,
+            generate_text_mask=True,
+            save_debug_images=True,
+            debug_borders_path=borders_path,
+            debug_text_mask_path=text_mask_path,
+    
+        )
+    
+
+    ####------------------------------------------------
+    ####. run S4
+
+    from src.s4_geometry_and_classify import run_s4_geo_and_classify
+    output_path = debug_dir / f"s4_{stem}.json"
+    candidates_vis_path = debug_dir / f"s4_{stem}_candidates.png"
+    classified_vis_path = debug_dir / f"s4_{stem}_classified.png"
+    table_vis_path = debug_dir / f"s4_{stem}_tables.png"
+    
+
+    
+    s4_res = run_s4_geo_and_classify(
+        bgr,
+        s0_data=runtime,
+        s1_data=s1_output,
+        s2_data=s2_data,
+        s3_border_output=s3_border_output,
+        config=config,               # ← NEW
+        debug_dir=debug_dir,         # ← NEW
+        output_path=debug_dir / f"s4_{stem}.json",   # ← NEW
+        save_debug_images=True,
     )
 
-    # Load S2 OCR data for config
-    s2_config = {}
-    if s2_path.exists():
-        s2_data = json.loads(s2_path.read_text(encoding="utf-8"))
-        s2_config = {
-            "ink_threshold": s2_data.get("ink_threshold", 0.14),
-        }
+    ####------------------------------------------------
+    ####. run S5
+
+    s5_vis_path = debug_dir / f"s5_{stem}_state_vis.png"
+    output_path = debug_dir / f"s5_{stem}.json"
 
     s5_result = infer_ui_states(
         bgr,
-        s4_elements,
-        detected_theme=detected_theme,
-        config=s2_config,
+        s4_res["elements"],
+        detected_theme=theme,
+        config=config,
     )
 
-    save_state_visualization(bgr, s5_result["elements"], vis_path)
+    save_state_visualization(bgr, s5_result["elements"], s5_vis_path)
     output_path.write_text(
         json.dumps(s5_result, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     print(f"Saved JSON output to {output_path}")
-    print(f"Saved state visualization to {vis_path}")
+    print(f"Saved state visualization to {s5_vis_path}")

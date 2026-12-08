@@ -3,128 +3,14 @@
 import cv2 # type: ignore
 import numpy as np # type: ignore
 from .s4_config import resolve_config
-
-
-def gray_image(img):
-    if not isinstance(img, np.ndarray) or img.dtype != np.uint8 or not img.size:
-        raise ValueError("Expected nonempty uint8 image")
-    if img.ndim == 2:
-        return img
-    if img.ndim == 3 and img.shape[2] == 1:
-        return img[:, :, 0]
-    if img.ndim == 3 and img.shape[2] in (3, 4):
-        return cv2.cvtColor(
-            img, cv2.COLOR_BGR2GRAY if img.shape[2] == 3 else cv2.COLOR_BGRA2GRAY
-        )
-    raise ValueError("Unsupported image shape")
-
-
-def intersection(a, b):
-    x, y, w, h = a
-    X, Y, W, H = b
-    return max(0, min(x + w, X + W) - max(x, X)) * max(0, min(y + h, Y + H) - max(y, Y))
-
-
-def _is_inside(inner, outer, pad=0):
-    """Full containment, retaining the original keyword argument names."""
-    x, y, w, h = inner
-    X, Y, W, H = outer
-    return (
-        x >= X - pad and y >= Y - pad and x + w <= X + W + pad and y + h <= Y + H + pad
-    )
-
-
-def _is_center_inside(inner, outer, pad=2):
-    """Legacy center-only containment; does not imply full containment."""
-    ix, iy, iw, ih = inner
-    ox, oy, ow, oh = outer
-    cx = ix + iw * 0.5
-    cy = iy + ih * 0.5
-    return ox - pad <= cx <= ox + ow + pad and oy - pad <= cy <= oy + oh + pad
-
-
-def union_bbox(boxes):
-    x = min(b[0] for b in boxes)
-    y = min(b[1] for b in boxes)
-    return [
-        x,
-        y,
-        max(b[0] + b[2] for b in boxes) - x,
-        max(b[1] + b[3] for b in boxes) - y,
-    ]
-
-
-def calibrate(
-    gray, items, text_height, visual_text_height=None, reliable=None, cfg=None
-):
-    """Use actual foreground rows in OCR crops only when supported by contrast."""
-    cfg = cfg or resolve_config()[0]
-    raw = float(text_height)
-    if not np.isfinite(raw) or raw <= 0:
-        raise ValueError("text_height must be finite and positive")
-    heights = []
-    glyphs = []
-    # Deterministic bounded sampling; reject overly narrow or huge observations.
-    step = max(1, len(items) // 160)
-    for it in items[::step][:160]:
-        x, y, w, h = it["bbox"]
-        if len(it["text"].strip()) < 2 or w < h * 0.65:
-            continue
-        heights.append(h)
-        roi = gray[y : y + h, x : x + w]
-        if roi.size < 9:
-            continue
-        bg = float(np.median(roi))
-        diff = cv2.absdiff(roi, np.full_like(roi, int(bg)))
-        q = float(np.percentile(diff, 90))
-        if q < 10:
-            continue
-        fg = diff >= max(8, q * 0.42)
-        # Reject rows dominated by long lines and require several foreground pixels.
-        density = fg.mean(axis=1)
-        rows = np.flatnonzero((density >= 0.035) & (density < 0.85))
-        if len(rows) < 3:
-            continue
-        # Largest contiguous band (avoid isolated border or noise rows).
-        bands = np.split(rows, np.where(np.diff(rows) > max(1, int(0.08 * h)))[0] + 1)
-        run = max(bands, key=len)
-        span = int(run[-1] - run[0] + 1)
-        if 0.25 * h <= span <= h:
-            glyphs.append(span)
-    visual = None
-    try:
-        v = float(visual_text_height)
-        if np.isfinite(v) and v >= 3:
-            visual = v
-    except (TypeError, ValueError):
-        pass
-    if len(glyphs) >= 4:
-        estimate = float(np.median(glyphs))
-        method = "local_glyph_rows"
-        if visual is not None and 0.65 <= visual / estimate <= 1.55:
-            estimate = float(np.median([estimate, visual]))
-            method += "+s2_visual"
-    elif visual is not None and reliable is not False:
-        estimate = visual
-        method = "s2_visual"
-    elif heights:
-        estimate = float(np.median(heights))
-        method = "ocr_bbox_median"
-    else:
-        estimate = raw
-        method = "s2_fallback"
-    H = max(3.0, estimate * cfg["geometry_calibration"])
-    return H, {
-        "method": method,
-        "raw_text_height": raw,
-        "geometry_text_height": H,
-        "glyph_sample_count": len(glyphs),
-        "ocr_height_median": float(np.median(heights)) if heights else None,
-        "s2_visual_text_height": visual,
-        "calibration_reliable": bool(
-            len(glyphs) >= 4 or (visual is not None and reliable is True)
-        ),
-    }
+from .s4_geo_util import (
+    gray_image,
+    intersection,
+    _is_inside,
+    _is_center_inside,
+    union_bbox,
+)
+from .s4_calibration import calibrate
 
 
 def _side_coverage(edges, b, H, cfg):
@@ -144,11 +30,9 @@ def _side_coverage(edges, b, H, cfg):
     ]
 
 
-def _straight_border_evidence(gray, b, H, cfg):
+def _straight_border_evidence(gray, dx, dy, b, H, cfg):
     if min(gray.shape) < 2:
         return [0.0, 0.0, 0.0, 0.0]
-    dx = cv2.absdiff(gray[:, 1:], gray[:, :-1])
-    dy = cv2.absdiff(gray[1:, :], gray[:-1, :])
     noise = float(np.median(np.maximum(dx[:-1, :], dy[:, :-1])[::4, ::4]))
     floor = max(cfg["edge_floor"], noise * cfg["edge_noise_multiplier"])
     vertical = np.zeros_like(gray)
@@ -305,7 +189,6 @@ def detect_geometry_candidates(
         v[:, 1:] = (dx >= floor).astype(np.uint8) * 255
         h[1:, :] = (dy >= floor).astype(np.uint8) * 255
         local_raw = cv2.bitwise_or(v, h)
-        del dx, dy
         L = max(3, round(H * cfg["line_length_h"]))
         G = max(2, round(H * cfg["close_gap_h"]))
         v = cv2.morphologyEx(v, cv2.MORPH_OPEN, np.ones((L, 1), np.uint8))
@@ -377,7 +260,7 @@ def detect_geometry_candidates(
                         and abs(x - q[0]) <= 0.7 * H
                         and q[0] + q[2] >= x + w + H
                         and (
-                            min(_straight_border_evidence(gray, b, H, cfg)) >= 0.85
+                            min(_straight_border_evidence(gray=gray, dx=dx, dy=dy, b=b, H=H, cfg=cfg)) >= 0.85
                             or circ >= 0.70            # curved controls (radio buttons)
                         )
                     ):

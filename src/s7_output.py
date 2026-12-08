@@ -14,14 +14,18 @@ def _box_center(bbox: List[int]) -> Tuple[float, float]:
 def _find_enclosing_section(
     bbox: List[int],
     group_boxes: List[dict],
-    pad: int = 4,
+    text_height: Optional[float] = None,
 ) -> Optional[str]:
     """
     Returns the title/label of the tightest enclosing group_box for a given element bbox.
+    Pad is 10% of text_height (fallback 4px) for DPI-consistent behavior.
     """
     cx, cy = _box_center(bbox)
     best_section: Optional[str] = None
     best_area = float("inf")
+
+    # Pad = 10% of text_height, fallback to 4px if text_height not available
+    pad = max(2, round(0.10 * text_height)) if text_height and text_height > 0 else 4
 
     for gb in group_boxes:
         gb_bbox = gb.get("bbox")
@@ -85,18 +89,20 @@ def _estimate_element_confidence(el: dict) -> float:
     if raw_conf is not None:
         try:
             c = float(raw_conf)
-            if c > 1.0:
-                c = c / 100.0
-            return round(max(0.0, min(1.0, c)), 4)
+            if c < 0.0 or c > 1.0:
+                # Contract violation: confidence should be in [0, 1].
+                # Clip conservatively instead of silently scaling.
+                c = max(0.0, min(1.0, c))
+            return round(c, 4)
         except (TypeError, ValueError):
             pass
 
     source = el.get("source", "geometry")
     elem_type = el.get("type", "unknown")
-    if source == "ocr+geometry":
-        return 0.85
     if source == "geometry+ocr":
         return 0.80
+    if source == "ocr":
+        return 0.70
     if elem_type in ("checkbox", "radio", "group_box", "panel"):
         return 0.75
     return 0.70
@@ -109,6 +115,7 @@ def build_structured_ui_output(
     detected_theme: str = "light",
     ocr_engine: Optional[str] = None,
     text_height: Optional[float] = None,
+    geometry_text_height: Optional[float] = None,
     include_containers: bool = False,
     graph: Optional[dict] = None,
 ) -> dict:
@@ -120,6 +127,17 @@ def build_structured_ui_output(
         raise ValueError("width and height must be positive.")
 
     group_boxes = [el for el in elements if el.get("type") == "group_box"]
+
+    # Build bbox -> S6 node id map for cross-reference (A2(i))
+    graph_node_by_bbox = {}
+    if graph is not None:
+        for node in graph.get("nodes", []):
+            bbox_tuple = tuple(node.get("bbox", []))
+            if bbox_tuple:
+                graph_node_by_bbox[bbox_tuple] = node["id"]
+
+    # Use geometry_text_height for scaling if available, fall back to text_height
+    scale_h = geometry_text_height or text_height
 
     formatted_elements: List[dict] = []
     idx_counter = 0
@@ -133,7 +151,7 @@ def build_structured_ui_output(
         if elem_type == "group_box":
             section = None
         else:
-            section = _find_enclosing_section(bbox, group_boxes) or _section_from_graph(el, graph)
+            section = _find_enclosing_section(bbox, group_boxes, scale_h) or _section_from_graph(el, graph)
 
         raw_label = el.get("label")
         label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else None
@@ -160,6 +178,11 @@ def build_structured_ui_output(
             "bbox_normalized": _normalize_bbox(bbox, width, height),
             "confidence": _estimate_element_confidence(el),
         }
+        # Cross-reference to S6 graph node (A2(i))
+        graph_node_id = graph_node_by_bbox.get(tuple(bbox))
+        if graph_node_id is not None:
+            entry["graph_node_id"] = graph_node_id
+
         if el.get("text"):
             entry["text"] = el["text"]
         if el.get("source"):
@@ -201,8 +224,12 @@ def save_final_visualization(
     output_path: Path,
 ) -> Path:
     vis = bgr_img.copy()
-    for el in elements:
-        x, y, w, h = el["bbox_pixel"]
+    for idx, el in enumerate(elements):
+        # Accept both S7-formatted (bbox_pixel) and S5-formatted (bbox)
+        bbox = el.get("bbox_pixel") or el.get("bbox")
+        if not bbox or len(bbox) != 4:
+            continue
+        x, y, w, h = [int(v) for v in bbox]
         elem_type = el["type"]
         state = el.get("state") or ""
 
@@ -222,7 +249,9 @@ def save_final_visualization(
             color = (180, 180, 180)
 
         cv2.rectangle(vis, (x, y), (x + w, y + h), color, 2)
-        caption = "{} {}".format(el["id"], elem_type)
+        # Use S7 id if present, otherwise generate from index
+        el_id = el.get("id", "el_{:03d}".format(idx + 1))
+        caption = "{} {}".format(el_id, elem_type)
         if el.get("label"):
             caption += " ({})".format(el["label"][:16])
         elif state:

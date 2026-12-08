@@ -51,7 +51,7 @@ def run_benchmark(image_path, num_warm_runs=5, num_measurement_runs=10):
     start = time.perf_counter()
     result = run_ocr_stage(
         bgr,
-        engine="rapidocr",
+        engine_name="rapidocr",
         save_debug_image=True,
         debug_image_path=output_vis_path,
     )
@@ -70,7 +70,7 @@ def run_benchmark(image_path, num_warm_runs=5, num_measurement_runs=10):
         warm_start = time.perf_counter()
         result = run_ocr_stage(
             bgr,
-            engine="rapidocr",
+            engine_name="rapidocr",
             save_debug_image=False,
         )
         warm_time = time.perf_counter() - warm_start
@@ -86,7 +86,7 @@ def run_benchmark(image_path, num_warm_runs=5, num_measurement_runs=10):
         start = time.perf_counter()
         result = run_ocr_stage(
             bgr,
-            engine="rapidocr",
+            engine_name="rapidocr",
             save_debug_image=False,
         )
         elapsed = time.perf_counter() - start

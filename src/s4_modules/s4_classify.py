@@ -1,29 +1,17 @@
 """Deterministic geometry + OCR classification. Evidence is not a calibrated probability."""
 
-import re
+
 from datetime import date
-import cv2
-import numpy as np
+import cv2 # pyright: ignore[reportMissingImports]
+import numpy as np # pyright: ignore[reportMissingImports]
 from .s4_config import resolve_config
-from .s4_geometry import (
-    gray_image,
-    calibrate,
-    detect_geometry_candidates,
-    intersection,
-    _is_inside,
-    union_bbox,
-)
+from .s4_geometry import calibrate, detect_geometry_candidates
 from .s4_ocr_association import normalize, assign_ocr, group, associate, confidence, cy
-from .s4_tables import detect_tables
-
-DATE_HINT = re.compile(r"\b(date|datum|geburtsdatum|dob|birthday)\b", re.I)
-DATE_PATTERN = re.compile(r"(\d{1,4})[./-](\d{1,2})[./-](\d{1,4})")
-ACTION_HINT = re.compile(
-    r"\b(save|reset|cancel|close|apply|submit|generate|export|import|print|add|remove|delete|search|speichern|abbrechen|schließen|ok)\b",
-    re.I,
-)
-SYMBOLS = {"+", "-", "−", "–", "×", "✕", "⋯", "…", "?", "!"}
-
+from .s4_tables import detect_tables, suppress_internal_candidates
+# L2 table semantics (opt-in, disabled by default)
+# from .s4_tables_L2 import enrich_tables_with_l2
+from .s4_semantics import SYMBOLS, DATE_PATTERN, DATE_HINT, ACTION_HINT
+from .s4_geo_util import gray_image, union_bbox, intersection, _is_inside
 
 def _valid_date(text):
     m = DATE_PATTERN.fullmatch(text.strip())
@@ -125,18 +113,21 @@ def _chevron(gray, b, H, ocr, cfg):
     return False
 
 
-def _containers(candidates, H):
+def _containers(candidates, H, img_h=None):
     containers = []
     leaves = []
     for c in candidates:
         b = c["bbox"]
         x, y, w, h = b
+        # Header chrome (top 3% of image) is never a group_box / panel
+        if img_h is not None and y < img_h * 0.03:
+            leaves.append(c)
+            continue
         children = [
             d
             for d in candidates
             if d is not c and d["area"] < c["area"] * 0.65 and _is_inside(d["bbox"], b)
         ]
-        # A long one-row bar is not a panel just because its width is large.
         is_container = (
             h > 2.65 * H
             and len(children) >= 2
@@ -268,7 +259,7 @@ def run_geometry_and_classify(
 
     # Extract horizontal and vertical line masks from local_lines (from local gradient + morphology)
     # which gives cleaner structural lines than border_img
-    local_lines = diag.get("local_lines")
+    local_lines = diag.pop("local_lines", None)
     if local_lines is not None and np.count_nonzero(local_lines) > 0:
         L = max(3, round(H * cfg.get("line_length_h", 0.45)))
         h_lines = cv2.morphologyEx(local_lines, cv2.MORPH_OPEN, np.ones((1, L), np.uint8))
@@ -330,7 +321,7 @@ def run_geometry_and_classify(
                 break
     candidates = [c for c in candidates if c["candidate_id"] not in wrappers]
     diag["weak_wrappers_removed"] = len(wrappers)
-    containers, leaves = _containers(candidates, H)
+    containers, leaves = _containers(candidates, H, ih)
     redundant = set()
     for c in containers:
         for d in containers:
@@ -387,8 +378,17 @@ def run_geometry_and_classify(
 
     # Detect tables using all phrases (after phrases and titles are computed)
     # Pass h_mask, v_mask for L1 grid detection, and titles for L0 filter
-    tables = detect_tables(candidates, all_phrases, H, cfg, gray,
+    tables = detect_tables(candidates, all_phrases, H, cfg,
                           h_mask=h_mask, v_mask=v_mask, ocr_items=items, titles=titles)
+
+    # L2: Table semantics enrichment (opt-in, disabled by default)
+    if cfg.get("l2_enabled", False):
+        from .s4_tables_L2 import enrich_tables_with_l2
+        tables = enrich_tables_with_l2(tables, items, H, cfg, diagnostics=diag)
+
+    # L1: Suppress internal candidates (line fragments, glyphs) inside table regions
+    candidates = suppress_internal_candidates(candidates, tables, H, cfg)
+
     table_candidate_ids = set()
     for t in tables:
         table_candidate_ids.update(t["candidate_ids"])
@@ -578,6 +578,10 @@ def run_geometry_and_classify(
         }
         if grid is not None:
             evidence["table"]["grid"] = {"rows": len(grid[0]), "cols": len(grid[1])}
+
+        # L2: Forward L2 data if present (no-op when l2_enabled is false)
+        if "l2" in table:
+            evidence["table"]["l2"] = table["l2"]
 
         emit(
             "table",

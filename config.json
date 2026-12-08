@@ -37,30 +37,62 @@
       "stage7": "s7_{stem}_{run_id}.json"
     }
   },
-  "runtime": {
+
+  "s0_init": {
+    "emit_init_report": true,
+    "allow_online": false,
     "opencv": {
-      "num_threads": 2,
-      "use_opencl": false,
-      "use_optimized": true
-    },
+      "num_threads": 2, 
+      "use_opencl": false, 
+      "use_optimized": true},
     "ocr": {
       "engine": "rapidocr",
+      "init_secondary": true,
       "engines": ["tesseract", "rapidocr"],
+      "lang_resources": ["eng", "deu"],
       "use_orientation_cls": false,
-      "rec_batch_num": 6,
-      "intra_op_threads": 2,
+      "rec_batch_num": 1,
+      "intra_op_threads": 1,
       "inter_op_threads": 1,
       "warmup_enabled": true,
+      "lib_dir": "libs",
       "model_paths": {
-        "det": "libs/PP-OCRv6_det_small.onnx",
-        "rec": "libs/PP-OCRv6_rec_small.onnx"
+        "det": "PP-OCRv6_det_small.onnx",
+        "rec": "PP-OCRv6_rec_small.onnx",
+        "rec_dict": "latin_dict.txt"
       }
     }
   },
+
+
+
   "s1_theme": {
     "threshold": 115,
-    "downscaling_width": 320
+    "downscaling_width": 320,
+    "ambiguity_margin": 15
   },
+
+
+    "s2_ocr": {
+      "engine": "rapidocr",
+      "engines": ["tesseract", "rapidocr"],
+      "lang": ["eng", "deu"],
+      "min_confidence": 0.4,
+      "fallback_text_height": 14.0,
+      "adaptive_resolution": true,
+      "max_long_side": 1600,
+      "min_scaling_factor": 0.5,
+      "preserve_original_resolution": true,
+      "grouping": {
+        "max_horizontal_gap_ratio": 0.5,
+        "max_abs_gap_px": 20
+      }
+      
+      
+      
+  },
+
+
   "s3_preprocess": {
     "resolution_scale": {
       "baseline_width": 1920.0,
@@ -76,22 +108,33 @@
     "blackhat_thresh": 48,
     "generate_text_mask": true
   },
-  "s2_ocr": {
-    "engines": ["tesseract", "rapidocr"],
-    "lang": null,
-    "min_confidence": 0.4,
-    "fallback_text_height": 14.0
-  },
+
   "s4_geometry": {
     "max_angle_deg": 3.0,
     "min_rectangularity": 0.8,
     "max_stroke_cv": 0.75,
     "line_length_h": 0.45,
-    "table_intersection_tol_h": 0.25
+    "table_intersection_tol_h": 0.25,
+    "l2_enabled": false,
+    "l2_min_cells": 4,
+    "l2_span_min_overlap": 0.20,
+    "l2_header_row_numeric_check": true,
+    "l2_type_majority_threshold": 0.6
   },
+
   "s5_state": {
-    "toggle_ink_threshold": 0.14
+    "ink_threshold": 0.14,
+    "indeterminate_threshold": 0.08,
+    "inset_ratio": 0.20,
+    "min_inset_px": 2,
+    "radio_dot_min_size": 3,
+    "radio_dot_max_size": 12,
+    "tab_horizontal_gap_factor": 1.5,
+    "tab_vertical_tol_factor": 0.6,
+    "enabled_contrast_factor": 0.7,
+    "hierarchy_overlap_threshold": 0.5
   },
+
   "s6_graph": {
     "max_neighbors": 3,
     "max_distance": "max"

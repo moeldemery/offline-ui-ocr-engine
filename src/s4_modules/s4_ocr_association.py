@@ -2,8 +2,10 @@
 
 import copy
 import math
-from .s4_geometry import intersection, union_bbox
-
+from .s4_geo_util import (
+    intersection,
+    union_bbox,
+)
 TOGGLE_SYMBOLS = "✓✔☑☐✗✘☒●○◉◯◻◼"
 
 
@@ -117,6 +119,7 @@ def pack(items):
         "observations": items,
         "source_ids": [s for t in items for s in t.get("source_ids", [])],
         "observation_ids": [t["observation_id"] for t in items],
+        "polygons": [t.get("polygon") for t in items if t.get("polygon") is not None],
     }
 
 

@@ -129,12 +129,10 @@ def test_validate_elements():
     except ValueError as e:
         assert "Duplicate" in str(e)
 
-    # Out of bounds
-    try:
-        _validate_elements([{"element_id": 0, "type": "text", "bbox": [250, 250, 100, 100]}], 200, 200)
-        assert False
-    except ValueError as e:
-        assert "out of frame bounds" in str(e)
+    # Out of bounds - should be clipped to frame
+    result = _validate_elements([{"element_id": 0, "type": "text", "bbox": [250, 250, 100, 100]}], 200, 200)
+    assert len(result) == 1
+    assert result[0]["bbox"] == [199, 199, 1, 1]  # Clipped to frame bounds
 
     print("✓ test_validate_elements passed")
 
@@ -412,7 +410,7 @@ def test_infer_ui_states_integration():
 
     assert "elements" in result
     assert "hierarchy" in result
-    assert "tree" in result
+    assert "tree" not in result  # tree field removed
     assert result["count"] == 5
 
     # Check hierarchy

@@ -523,7 +523,7 @@ def test_deterministic_execution():
         bgr = create_test_bgr_image()
         results = []
         for _ in range(3):
-            res = run_ocr_stage(bgr, engine="rapidocr", save_debug_image=False)
+            res = run_ocr_stage(bgr, engine_name="rapidocr", save_debug_image=False)
             results.append(res)
 
         # All results should be identical
@@ -550,7 +550,7 @@ def test_original_image_preservation():
         mock_engine.return_value = result_obj
         mock_get_engine.return_value = mock_engine
 
-        run_ocr_stage(bgr, engine="rapidocr", save_debug_image=False)
+        run_ocr_stage(bgr, engine_name="rapidocr", save_debug_image=False)
         # Image should be unchanged
         assert np.array_equal(bgr, original_data)
     print("✓ test_original_image_preservation passed")
@@ -570,7 +570,7 @@ def test_json_serialization():
         mock_get_engine.return_value = mock_engine
 
         bgr = create_test_bgr_image()
-        result = run_ocr_stage(bgr, engine="rapidocr", save_debug_image=False)
+        result = run_ocr_stage(bgr, engine_name="rapidocr", save_debug_image=False)
 
         # Should not raise
         json_str = json.dumps(result, allow_nan=False)
@@ -594,7 +594,7 @@ def test_tesseract_confidence_filtering():
         }
 
         bgr = create_test_bgr_image()
-        result = run_ocr_stage(bgr, engine="tesseract", min_confidence=0.4, save_debug_image=False)
+        result = run_ocr_stage(bgr, engine_name="tesseract", min_confidence=0.4, save_debug_image=False)
 
         # Should have 2 observations (95% and 85%), not 3
         assert result["observation_count"] == 2
@@ -624,7 +624,7 @@ def test_rapidocr_confidence_filtering():
         mock_get_engine.return_value = mock_engine
 
         bgr = create_test_bgr_image()
-        result = run_ocr_stage(bgr, engine="rapidocr", min_confidence=0.4, save_debug_image=False)
+        result = run_ocr_stage(bgr, engine_name="rapidocr", min_confidence=0.4, save_debug_image=False)
 
         assert result["observation_count"] == 2
         texts = [obs["text"] for obs in result["raw_items"]]
@@ -648,7 +648,7 @@ def test_theme_hint_passed_through():
         mock_get_engine.return_value = mock_engine
 
         bgr = create_test_bgr_image()
-        result = run_ocr_stage(bgr, engine="rapidocr", theme_hint="dark", save_debug_image=False)
+        result = run_ocr_stage(bgr, engine_name="rapidocr", theme_hint="dark", save_debug_image=False)
         assert result["theme_hint"] == "dark"
     print("✓ test_theme_hint_passed_through passed")
 
@@ -667,7 +667,7 @@ def test_preprocess_strategy_recorded():
         mock_get_engine.return_value = mock_engine
 
         bgr = create_test_bgr_image()
-        result = run_ocr_stage(bgr, engine="rapidocr", save_debug_image=False)
+        result = run_ocr_stage(bgr, engine_name="rapidocr", save_debug_image=False)
         assert result["preprocess_strategy"] == "bgr_passthrough"
 
         # Test Tesseract
@@ -676,10 +676,10 @@ def test_preprocess_strategy_recorded():
                 "text": ["Test"], "conf": [95], "left": [10], "top": [10],
                 "width": [40], "height": [20],
             }
-            result = run_ocr_stage(bgr, engine="tesseract", save_debug_image=False)
+            result = run_ocr_stage(bgr, engine_name="tesseract", save_debug_image=False)
             assert result["preprocess_strategy"] == "bgr2rgb"
 
-            result = run_ocr_stage(bgr, engine="tesseract", preprocess_invert=True, save_debug_image=False)
+            result = run_ocr_stage(bgr, engine_name="tesseract", preprocess_invert=True, save_debug_image=False)
             assert result["preprocess_strategy"] == "bgr2rgb_invert"
     print("✓ test_preprocess_strategy_recorded passed")
 
@@ -698,7 +698,7 @@ def test_timings_included():
         mock_get_engine.return_value = mock_engine
 
         bgr = create_test_bgr_image()
-        result = run_ocr_stage(bgr, engine="rapidocr", save_debug_image=False)
+        result = run_ocr_stage(bgr, engine_name="rapidocr", save_debug_image=False)
 
         assert "timings" in result
         assert "preprocess_ms" in result["timings"]
@@ -727,7 +727,7 @@ def test_legacy_box_field():
         mock_get_engine.return_value = mock_engine
 
         bgr = create_test_bgr_image()
-        result = run_ocr_stage(bgr, engine="rapidocr", save_debug_image=False)
+        result = run_ocr_stage(bgr, engine_name="rapidocr", save_debug_image=False)
 
         assert "box" in result["raw_items"][0]
         assert result["raw_items"][0]["box"] == result["raw_items"][0]["polygon"]
@@ -753,7 +753,7 @@ def test_bbox_ocr_bbox_independent():
         mock_get_engine.return_value = mock_engine
 
         bgr = create_test_bgr_image()
-        result = run_ocr_stage(bgr, engine="rapidocr", save_debug_image=False)
+        result = run_ocr_stage(bgr, engine_name="rapidocr", save_debug_image=False)
 
         label = result["initial_labels"][0]
         assert "bbox" in label
@@ -797,7 +797,7 @@ def test_legacy_ocr_bbox_field():
         mock_get_engine.return_value = mock_engine
 
         bgr = create_test_bgr_image()
-        result = run_ocr_stage(bgr, engine="rapidocr", save_debug_image=False)
+        result = run_ocr_stage(bgr, engine_name="rapidocr", save_debug_image=False)
 
         assert "ocr_bbox" in result["initial_labels"][0]
         assert result["initial_labels"][0]["ocr_bbox"] == result["initial_labels"][0]["bbox"]
@@ -819,7 +819,7 @@ def test_text_mask_argument():
 
         bgr = create_test_bgr_image()
         # Pass text_mask - should not error
-        result = run_ocr_stage(bgr, engine="rapidocr", text_mask=np.zeros((100,100), dtype=np.uint8), save_debug_image=False)
+        result = run_ocr_stage(bgr, engine_name="rapidocr", text_mask=np.zeros((100,100), dtype=np.uint8), save_debug_image=False)
         assert result is not None
     print("✓ test_text_mask_argument passed")
 
@@ -874,7 +874,7 @@ def test_snapshot1_regression_tesseract():
     with Image.open(snapshot_path) as pil_img:
         bgr = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
 
-    result = run_ocr_stage(bgr, engine="tesseract", save_debug_image=False)
+    result = run_ocr_stage(bgr, engine_name="tesseract", save_debug_image=False)
     assert result["engine"] == "tesseract"
     assert result["observation_count"] >= 0
     assert result["text_height"] > 0
@@ -907,7 +907,7 @@ def test_snapshot1_regression_rapidocr():
     initialize_system(config)
 
     try:
-        result = run_ocr_stage(bgr, engine="rapidocr", save_debug_image=False)
+        result = run_ocr_stage(bgr, engine_name="rapidocr", save_debug_image=False)
         assert result["engine"] == "rapidocr"
         assert result["observation_count"] >= 0
         assert result["text_height"] > 0
